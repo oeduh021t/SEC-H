@@ -3706,19 +3706,25 @@ app.delete('/api/fornecedores/:id', permitirApenas(['admin', 'coordenador', 'tec
 });
 
 // -------------------------------------------------------------------------
-// FILTROS DE ÁGUA
+// FILTROS DE ÁGUA & QUALIDADE DA ÁGUA
 // -------------------------------------------------------------------------
+
+// 1. Listar Pontos Monitorados + Previsão de Demanda de Refis (30 dias)
 app.get('/api/filtros', permitirApenas(['admin', 'coordenador', 'tecnico', 'usuario']), (req, res) => {
     const query = `
-        SELECT f.id, f.nome, f.setor_id, f.equipamento_id, f.modelo_refil, f.data_ultima_troca, f.periodicidade_meses, f.observacoes,
-               s.nome as setor_nome,
-               e.nome as equipamento_nome, e.patrimonio as equipamento_patrimonio,
-               DATE_ADD(f.data_ultima_troca, INTERVAL COALESCE(f.periodicidade_meses, 3) MONTH) as data_vencimento,
-               DATEDIFF(DATE_ADD(f.data_ultima_troca, INTERVAL COALESCE(f.periodicidade_meses, 3) MONTH), CURDATE()) as dias_restantes
+        SELECT f.id, f.nome, f.setor_id, f.equipamento_id, f.item_estoque_id, f.modelo_refil,
+               f.data_ultima_troca, f.periodicidade_meses, f.observacoes, f.cubic_acumulado,
+               s.nome AS setor_nome,
+               e.nome AS equipamento_nome, e.patrimonio AS equipamento_patrimonio,
+               ie.nome AS item_estoque_nome, ie.quantidade AS item_estoque_saldo, ie.valor_unitario AS item_estoque_valor,
+               DATE_ADD(f.data_ultima_troca, INTERVAL COALESCE(f.periodicidade_meses, 3) MONTH) AS data_vencimento,
+               DATEDIFF(DATE_ADD(f.data_ultima_troca, INTERVAL COALESCE(f.periodicidade_meses, 3) MONTH), CURDATE()) AS dias_restantes
         FROM filtros_agua f
         LEFT JOIN setores s ON f.setor_id = s.id
         LEFT JOIN equipamentos e ON f.equipamento_id = e.id
-        ORDER BY data_vencimento ASC
+        LEFT JOIN itens_estoque ie ON f.item_estoque_id = ie.id
+        WHERE COALESCE(f.ativo, 1) = 1
+        ORDER BY data_vencimento ASC, f.nome ASC
     `;
     db.query(query, (err, result) => {
         if (err) {
@@ -3729,132 +3735,167 @@ app.get('/api/filtros', permitirApenas(['admin', 'coordenador', 'tecnico', 'usua
     });
 });
 
+// 2. Histórico Individual de um Ponto de Filtragem
+app.get('/api/filtros/:id/historico', permitirApenas(['admin', 'coordenador', 'tecnico', 'usuario']), (req, res) => {
+    const { id } = req.params;
+    const query = `
+        SELECT id, filtro_id, data_troca, tecnico_nome, obs_intervencao
+        FROM filtros_historico
+        WHERE filtro_id = ?
+        ORDER BY data_troca DESC, id DESC
+    `;
+    db.query(query, [id], (err, results) => {
+        if (err) return res.status(500).json({ error: err.message });
+        res.json(results || []);
+    });
+});
+
+// 3. Cadastrar Novo Ponto de Filtragem
 app.post('/api/filtros', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
-    const { nome, setor_id, equipamento_id, modelo_refil, data_ultima_troca, periodicidade_meses, observacoes } = req.body;
-    
-    const v_setor = setor_id ? Number(setor_id) : null;
+    const { nome, setor_id, equipamento_id, item_estoque_id, modelo_refil, data_ultima_troca, periodicidade_meses, observacoes } = req.body;
+
+    if (!nome || !setor_id) {
+        return res.status(400).json({ error: "Identificação do ponto e setor são obrigatórios." });
+    }
+
+    const v_setor = Number(setor_id);
     const v_equip = equipamento_id && equipamento_id !== "" && equipamento_id !== "null" ? Number(equipamento_id) : null;
+    const v_item = item_estoque_id && item_estoque_id !== "" && item_estoque_id !== "null" ? Number(item_estoque_id) : null;
     const v_periodo = periodicidade_meses ? Number(periodicidade_meses) : 3;
     const v_data = data_ultima_troca || new Date().toISOString().split('T')[0];
 
     const query = `
         INSERT INTO filtros_agua 
-        (nome, setor_id, equipamento_id, modelo_refil, data_ultima_troca, periodicidade_meses, observacoes) 
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        (nome, setor_id, equipamento_id, item_estoque_id, modelo_refil, data_ultima_troca, periodicidade_meses, observacoes) 
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `;
-    
-    db.query(query, [nome, v_setor, v_equip, modelo_refil || null, v_data, v_periodo, observacoes || null], (err, result) => {
+
+    db.query(query, [nome.trim(), v_setor, v_equip, v_item, modelo_refil || null, v_data, v_periodo, observacoes || null], (err, result) => {
         if (err) return res.status(500).json({ error: err.message });
         res.status(201).json({ message: "Ponto de filtragem monitorado com sucesso!", id: result.insertId });
     });
 });
 
+// 4. Editar Ponto de Filtragem Existente
+app.put('/api/filtros/:id', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
+    const { id } = req.params;
+    const { nome, setor_id, equipamento_id, item_estoque_id, modelo_refil, data_ultima_troca, periodicidade_meses, observacoes } = req.body;
+
+    const v_setor = setor_id ? Number(setor_id) : null;
+    const v_equip = equipamento_id && equipamento_id !== "" && equipamento_id !== "null" ? Number(equipamento_id) : null;
+    const v_item = item_estoque_id && item_estoque_id !== "" && item_estoque_id !== "null" ? Number(item_estoque_id) : null;
+    const v_periodo = periodicidade_meses ? Number(periodicidade_meses) : 3;
+
+    const query = `
+        UPDATE filtros_agua
+        SET nome = ?,
+            setor_id = ?,
+            equipamento_id = ?,
+            item_estoque_id = ?,
+            modelo_refil = ?,
+            data_ultima_troca = COALESCE(?, data_ultima_troca),
+            periodicidade_meses = ?,
+            observacoes = ?
+        WHERE id = ?
+    `;
+
+    db.query(query, [nome.trim(), v_setor, v_equip, v_item, modelo_refil || null, data_ultima_troca || null, v_periodo, observacoes || null, id], (err) => {
+        if (err) return res.status(500).json({ error: err.message });
+        res.json({ message: "Ponto de filtragem atualizado com sucesso!" });
+    });
+});
+
+// 5. Excluir / Desativar Ponto Duplicado ou Removido
+app.delete('/api/filtros/:id', permitirApenas(['admin', 'coordenador']), (req, res) => {
+    const { id } = req.params;
+    db.query("UPDATE filtros_agua SET ativo = 0 WHERE id = ?", [id], (err) => {
+        if (err) return res.status(500).json({ error: err.message });
+        res.json({ message: "Ponto de filtragem removido do cronograma." });
+    });
+});
+
+// 6. Registrar Troca de Refil (com data real da troca, baixa de estoque e log no prontuário)
 app.post('/api/filtros/baixa', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
-    const { filtro_id, tecnico_nome, obs_intervencao, item_id, quantity, quantidade } = req.body;
+    const { filtro_id, data_troca, tecnico_nome, obs_intervencao, item_id, quantity, quantidade } = req.body;
     const qtd_usada = Number(quantidade || quantity || 0);
+    const dataExecucao = data_troca || new Date().toISOString().split('T')[0];
 
     db.beginTransaction((err, conn) => {
         if (err) return res.status(500).json({ error: err.message });
 
-        const queryUpdate = `UPDATE filtros_agua SET data_ultima_troca = CURDATE() WHERE id = ?`;
-        conn.query(queryUpdate, [filtro_id], (errUp) => {
-            if (errUp) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUp.message }); });
+        conn.query("SELECT id, nome, equipamento_id, periodicidade_meses FROM filtros_agua WHERE id = ?", [filtro_id], (errFiltro, resFiltro) => {
+            if (errFiltro || resFiltro.length === 0) {
+                return conn.rollback(() => { conn.release(); res.status(404).json({ error: "Ponto de filtragem não encontrado." }); });
+            }
 
-            if (item_id && qtd_usada > 0) {
-                conn.query("SELECT nome, quantidade, valor_unitario FROM itens_estoque WHERE id = ?", [item_id], (errEstoque, results) => {
-                    if (errEstoque || results.length === 0) {
-                        return conn.rollback(() => { conn.release(); res.status(400).json({ error: "Item de refil não localizado no almoxarifado." }); });
-                    }
+            const filtro = resFiltro[0];
 
-                    const item = results[0];
-                    if (item.quantidade < qtd_usada) {
-                        return conn.rollback(() => { conn.release(); res.status(400).json({ error: `Estoque insuficiente! Saldo atual: ${item.quantidade} un.` }); });
-                    }
+            const queryUpdate = `UPDATE filtros_agua SET data_ultima_troca = GREATEST(COALESCE(data_ultima_troca, ?), ?) WHERE id = ?`;
+            conn.query(queryUpdate, [dataExecucao, dataExecucao, filtro_id], (errUp) => {
+                if (errUp) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUp.message }); });
 
-                    const cubic_total = item.valor_unitario * qtd_usada;
-                    const log_intervencao = `${obs_intervencao || 'Troca de refil.'} [Peça Deduzida: ${qtd_usada}x ${item.nome} | Custo Médio: R$ ${cubic_total.toFixed(2)}]`;
+                const finalizarComProntuario = (logFinal, callbackFinal) => {
+                    const queryHist = `INSERT INTO filtros_historico (filtro_id, data_troca, tecnico_nome, obs_intervencao) VALUES (?, ?, ?, ?)`;
+                    conn.query(queryHist, [filtro_id, dataExecucao, tecnico_nome || 'Técnico', logFinal], (errHist) => {
+                        if (errHist) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errHist.message }); });
 
-                    const queryUpdateFiltro = `
-                        UPDATE filtros_agua 
-                        SET cubic_acumulado = cubic_acumulado + ?
-                        WHERE id = ?`;
+                        // Se o ponto está vinculado a um bebedouro cadastrado, registra também na linha do tempo do ativo
+                        if (filtro.equipamento_id) {
+                            const descAtivo = `[QUALIDADE DA ÁGUA / TROCA DE REFIL] ${filtro.nome}: ${logFinal}`;
+                            conn.query(
+                                `INSERT INTO equipamentos_historico (equipamento_id, status_anterior, status_novo, descricao_log, tecnico_nome, data_movimentacao) VALUES (?, 'Ativo', 'Ativo', ?, ?, NOW())`,
+                                [filtro.equipamento_id, descAtivo, tecnico_nome || 'Técnico'],
+                                (errEqHist) => {
+                                    if (errEqHist) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errEqHist.message }); });
+                                    callbackFinal();
+                                }
+                            );
+                        } else {
+                            callbackFinal();
+                        }
+                    });
+                };
 
-                    conn.query(queryUpdateFiltro, [cubic_total, filtro_id], (errCusto) => {
-                        if (errCusto) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCusto.message }); });
+                if (item_id && qtd_usada > 0) {
+                    conn.query("SELECT nome, quantidade, valor_unitario FROM itens_estoque WHERE id = ?", [item_id], (errEstoque, results) => {
+                        if (errEstoque || results.length === 0) {
+                            return conn.rollback(() => { conn.release(); res.status(400).json({ error: "Item de refil não localizado no almoxarifado." }); });
+                        }
 
-                        const queryHist = `INSERT INTO filtros_historico (filtro_id, data_troca, tecnico_nome, obs_intervencao) VALUES (?, CURDATE(), ?, ?)`;
-                        conn.query(queryHist, [filtro_id, tecnico_nome || 'Técnico', log_intervencao], (errHist) => {
-                            if (errHist) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errHist.message }); });
+                        const item = results[0];
+                        if (item.quantidade < qtd_usada) {
+                            return conn.rollback(() => { conn.release(); res.status(400).json({ error: `Estoque insuficiente! Saldo atual: ${item.quantidade} un.` }); });
+                        }
+
+                        const custo_total = Number(item.valor_unitario || 0) * qtd_usada;
+                        const log_intervencao = `${obs_intervencao || 'Troca de refil.'} [Peça Deduzida: ${qtd_usada}x ${item.nome} | Custo Médio: R$ ${custo_total.toFixed(2)}]`;
+
+                        conn.query("UPDATE filtros_agua SET cubic_acumulado = COALESCE(cubic_acumulado, 0) + ? WHERE id = ?", [custo_total, filtro_id], (errCusto) => {
+                            if (errCusto) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCusto.message }); });
 
                             conn.query("UPDATE itens_estoque SET quantidade = quantidade - ? WHERE id = ?", [qtd_usada, item_id], (errDeduz) => {
                                 if (errDeduz) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errDeduz.message }); });
 
-                                conn.commit((errCommit) => {
-                                    if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
-                                    conn.release();
-                                    res.json({ message: "Refil trocado, estoque deduzido e custo processado com sucesso! 🚰✅" });
+                                finalizarComProntuario(log_intervencao, () => {
+                                    conn.commit((errCommit) => {
+                                        if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
+                                        conn.release();
+                                        res.json({ message: "Refil trocado, estoque deduzido e prontuário atualizado! 🚰✅" });
+                                    });
                                 });
                             });
                         });
                     });
-                });
-            } else {
-                const queryHist = `INSERT INTO filtros_historico (filtro_id, data_troca, tecnico_nome, obs_intervencao) VALUES (?, CURDATE(), ?, ?)`;
-                conn.query(queryHist, [filtro_id, tecnico_nome || 'Técnico', obs_intervencao || 'Troca manual sem peça do estoque'], (errHist) => {
-                    if (errHist) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errHist.message }); });
-
-                    conn.commit((errCommit) => {
-                        if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
-                        conn.release();
-                        res.json({ message: "Troca registrada com sucesso!" });
+                } else {
+                    finalizarComProntuario(obs_intervencao || 'Troca manual sem peça do estoque', () => {
+                        conn.commit((errCommit) => {
+                            if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
+                            conn.release();
+                            res.json({ message: "Troca registrada com sucesso!" });
+                        });
                     });
-                });
-            }
-        });
-    });
-});
-
-app.get('/api/filtros/relatorio', permitirApenas(['admin', 'coordenador']), (req, res) => {
-    const { data_inicio, data_fim } = req.query;
-    const inicio = data_inicio ? `${data_inicio} 00:00:00` : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0] + ' 00:00:00';
-    const fim = data_fim ? `${data_fim} 23:59:59` : new Date().toISOString().split('T')[0] + ' 23:59:59';
-
-    const query = `
-        SELECT h.id, h.data_troca, h.tecnico_nome, h.obs_intervencao, f.nome AS filtro_nome, s.nome AS setor_nome
-        FROM filtros_historico h
-        JOIN filtros_agua f ON h.filtro_id = f.id
-        LEFT JOIN setores s ON f.setor_id = s.id
-        WHERE h.data_troca BETWEEN ? AND ?
-        ORDER BY h.data_troca DESC
-    `;
-
-    db.query(query, [inicio, fim], (err, results) => {
-        if (err) return res.status(500).json({ error: err.message });
-
-        let totalFiltrosTrocados = results.length;
-        let custoTotalPeriodo = 0;
-
-        results.forEach(row => {
-            if (row.obs_intervencao && row.obs_intervencao.includes('Custo Médio: R$')) {
-                try {
-                    const partes = row.obs_intervencao.split('Custo Médio: R$');
-                    if (partes[1]) {
-                        const valorLimpo = partes[1].replace(']', '').trim();
-                        custoTotalPeriodo += parseFloat(valorLimpo) || 0;
-                    }
-                } catch (e) {
-                    console.error("Erro ao calcular valor da troca:", e);
                 }
-            }
-        });
-
-        res.json({
-            periodo: { inicio, fim },
-            indicators: { 
-                total_trocas: totalFiltrosTrocados, 
-                custo_total: Number(custoTotalPeriodo) || 0 
-            },
-            detalhes: results
+            });
         });
     });
 });
@@ -4088,7 +4129,7 @@ app.get('/api/equipamentos/reservas', permitirApenas(['admin', 'coordenador', 't
 });
 
 // -------------------------------------------------------------------------
-// GASES MEDICINAIS & MANIFOLD
+// GASES MEDICINAIS & MANIFOLD (VERSÃO PRODUÇÃO)
 // -------------------------------------------------------------------------
 
 // 1. Obter status do Manifold
@@ -4102,19 +4143,17 @@ app.get('/api/gases/manifold', permitirApenas(['admin', 'coordenador', 'tecnico'
     });
 });
 
-// 2. Registrar a Virada do Manifold (Troca dos 12 cilindros e fechamento de ciclo)
+// 2. Registrar a Virada do Manifold
 app.post('/api/gases/manifold/virada', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
-    const { ramal_que_esvaziou, tecnico_nome, observacao } = req.body;
+    const { ramal_que_esvaziou, tecnico_nome, pressao_rede_bar, pressao_cilindros_bar, data_virada, observacao } = req.body;
+    const dataEvento = data_virada ? new Date(data_virada) : new Date();
 
     db.beginTransaction((err, conn) => {
         if (err) return res.status(500).json({ error: err.message });
 
         conn.query("SELECT * FROM gases_manifold WHERE id = 1 FOR UPDATE", (errMan, resMan) => {
             if (errMan || resMan.length === 0) {
-                return conn.rollback(() => { 
-                    conn.release(); 
-                    res.status(500).json({ error: "Manifold não localizado." }); 
-                });
+                return conn.rollback(() => { conn.release(); res.status(500).json({ error: "Manifold não localizado." }); });
             }
 
             const manifold = resMan[0];
@@ -4122,81 +4161,100 @@ app.post('/api/gases/manifold/virada', permitirApenas(['admin', 'coordenador', '
             const novoRamalAtivo = ramalAntigo === 'A' ? 'B' : 'A';
             const qtdTroca = Number(manifold.capacidade_por_ramal || 12);
 
-            // ⏱️ Cálculo exato de duração em horas do ramal que acabou de esvaziar
             let duracaoHoras = null;
             if (manifold.data_ultima_virada) {
-                const ms = new Date().getTime() - new Date(manifold.data_ultima_virada).getTime();
-                duracaoHoras = Number((ms / (1000 * 60 * 60)).toFixed(1));
+                const ms = dataEvento.getTime() - new Date(manifold.data_ultima_virada).getTime();
+                if (ms > 0) duracaoHoras = Number((ms / (1000 * 60 * 60)).toFixed(1));
             }
 
-            conn.query("SELECT id, quantidade_atual, valor_ultimo_cilindro FROM gases_estoque WHERE tipo_gas LIKE '%Oxigênio%' LIMIT 1", (errO2, resO2) => {
+            // Prioriza o gás marcado com usa_manifold = 1; fallback para Oxigênio de maior capacidade
+            const sqlGasManifold = `
+                SELECT id, quantidade_atual, valor_ultimo_cilindro 
+                FROM gases_estoque 
+                WHERE usa_manifold = 1 OR tipo_gas LIKE '%Oxigênio%'
+                ORDER BY usa_manifold DESC, capacidade_cilindro DESC
+                LIMIT 1
+            `;
+
+            conn.query(sqlGasManifold, (errO2, resO2) => {
                 if (errO2 || resO2.length === 0) {
-                    return conn.rollback(() => { 
-                        conn.release(); 
-                        res.status(404).json({ error: "Estoque de Oxigênio não configurado." }); 
-                    });
+                    return conn.rollback(() => { conn.release(); res.status(404).json({ error: "Gás principal do Manifold não configurado." }); });
                 }
 
                 const estoqueO2 = resO2[0];
                 if (estoqueO2.quantidade_atual < qtdTroca) {
                     return conn.rollback(() => {
                         conn.release();
-                        res.status(400).json({ 
-                            error: `Estoque insuficiente! Saldo na central: ${estoqueO2.quantidade_atual} un. Necessário: ${qtdTroca} un.` 
+                        res.status(400).json({
+                            error: `Estoque insuficiente! Saldo cheio: ${estoqueO2.quantidade_atual} un. Necessário: ${qtdTroca} un.`
                         });
                     });
                 }
 
-                // Deduz os 12 cilindros do estoque físico
-                conn.query("UPDATE gases_estoque SET quantidade_atual = quantidade_atual - ? WHERE id = ?", [qtdTroca, estoqueO2.id], (errUpEst) => {
-                    if (errUpEst) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUpEst.message }); });
+                // Deduz 12 cheios e soma 12 cascos vazios na central
+                conn.query(
+                    "UPDATE gases_estoque SET quantidade_atual = quantidade_atual - ?, quantidade_vazios = quantidade_vazios + ? WHERE id = ?",
+                    [qtdTroca, qtdTroca, estoqueO2.id],
+                    (errUpEst) => {
+                        if (errUpEst) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUpEst.message }); });
 
-                    // Atualiza estado do Manifold e armazena o ciclo
-                    const updateManifoldSql = `
-                        UPDATE gases_manifold 
-                        SET ramal_ativo = ?, 
-                            status_ramal_a = CASE WHEN ? = 'A' THEN 'Em Uso' ELSE 'Cheio' END,
-                            status_ramal_b = CASE WHEN ? = 'B' THEN 'Em Uso' ELSE 'Cheio' END,
-                            data_ultima_virada = NOW(),
-                            ultimo_tecnico = ?,
-                            observacao = ?
-                        WHERE id = 1
-                    `;
-                    const obsManifold = observacao ? String(observacao).trim() : `Virada de manifold para Ramal ${novoRamalAtivo}`;
-
-                    conn.query(updateManifoldSql, [novoRamalAtivo, novoRamalAtivo, novoRamalAtivo, tecnico_nome || 'Técnico', obsManifold], (errUpMan) => {
-                        if (errUpMan) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUpMan.message }); });
-
-                        const duracaoTexto = duracaoHoras !== null ? ` (Duração: ${duracaoHoras}h)` : '';
-                        const logVirada = `[VIRADA MANIFOLD] Ramal ${ramalAntigo} esvaziou${duracaoTexto}. Ramal ${novoRamalAtivo} assumiu a rede. 12 cilindros novos instalados no Ramal ${ramalAntigo}. ${observacao ? `Obs: ${observacao}` : ''}`.trim();
-
-                        const queryHist = `
-                            INSERT INTO gases_movimentacoes 
-                            (tipo_gas_id, tipo_movimentacao, quantidade_cilindros, valor_unitario_cilindro, tecnico_responsavel, observacao, tempo_duracao_horas, data_movimentacao)
-                            VALUES (?, 'Saida', ?, ?, ?, ?, ?, NOW())
+                        const updateManifoldSql = `
+                            UPDATE gases_manifold 
+                            SET ramal_ativo = ?, 
+                                status_ramal_a = CASE WHEN ? = 'A' THEN 'Em Uso' ELSE 'Cheio' END,
+                                status_ramal_b = CASE WHEN ? = 'B' THEN 'Em Uso' ELSE 'Cheio' END,
+                                data_ultima_virada = ?,
+                                ultimo_tecnico = ?,
+                                observacao = ?
+                            WHERE id = 1
                         `;
+                        const obsManifold = observacao ? String(observacao).trim() : `Virada de manifold para Ramal ${novoRamalAtivo}`;
 
-                        conn.query(queryHist, [
-                            estoqueO2.id, 
-                            qtdTroca, 
-                            estoqueO2.valor_ultimo_cilindro || 0, 
-                            tecnico_nome || 'Técnico', 
-                            logVirada,
-                            duracaoHoras
-                        ], (errHist) => {
-                            if (errHist) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errHist.message }); });
+                        conn.query(
+                            updateManifoldSql,
+                            [novoRamalAtivo, novoRamalAtivo, novoRamalAtivo, dataEvento, tecnico_nome || 'Técnico', obsManifold],
+                            (errUpMan) => {
+                                if (errUpMan) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUpMan.message }); });
 
-                            conn.commit((errCommit) => {
-                                if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
-                                conn.release();
-                                res.json({ 
-                                    message: `Manifold virado para Ramal ${novoRamalAtivo}! Carga anterior durou ${duracaoHoras || '---'} horas. 🔄🚰`,
-                                    duracao_horas: duracaoHoras
-                                });
-                            });
-                        });
-                    });
-                });
+                                const duracaoTexto = duracaoHoras !== null ? ` (Duração: ${duracaoHoras}h)` : '';
+                                const logVirada = `[VIRADA MANIFOLD] Ramal ${ramalAntigo} esvaziou${duracaoTexto}. Ramal ${novoRamalAtivo} assumiu a rede. ${qtdTroca} cilindros trocados. ${observacao ? observacao : ''}`.trim();
+
+                                const queryHist = `
+                                    INSERT INTO gases_movimentacoes 
+                                    (tipo_gas_id, tipo_movimentacao, quantidade_cilindros, valor_unitario_cilindro, tecnico_responsavel, observacao, tempo_duracao_horas, pressao_rede_bar, pressao_cilindros_bar, data_movimentacao)
+                                    VALUES (?, 'Saida', ?, ?, ?, ?, ?, ?, ?, ?)
+                                `;
+
+                                conn.query(
+                                    queryHist,
+                                    [
+                                        estoqueO2.id,
+                                        qtdTroca,
+                                        estoqueO2.valor_ultimo_cilindro || 0,
+                                        tecnico_nome || 'Técnico',
+                                        logVirada,
+                                        duracaoHoras,
+                                        pressao_rede_bar || null,
+                                        pressao_cilindros_bar || null,
+                                        dataEvento
+                                    ],
+                                    (errHist) => {
+                                        if (errHist) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errHist.message }); });
+
+                                        conn.commit((errCommit) => {
+                                            if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
+                                            conn.release();
+                                            res.json({
+                                                message: `Manifold virado para Ramal ${novoRamalAtivo}! Carga anterior durou ${duracaoHoras || '---'} horas.`,
+                                                duracao_horas: duracaoHoras
+                                            });
+                                        });
+                                    }
+                                );
+                            }
+                        );
+                    }
+                );
             });
         });
     });
@@ -4206,10 +4264,10 @@ app.post('/api/gases/manifold/virada', permitirApenas(['admin', 'coordenador', '
 app.get('/api/gases', permitirApenas(['admin', 'coordenador', 'tecnico', 'usuario']), (req, res) => {
     const query = `
         SELECT *, 
-               (quantidade_atual * capacidade_cilindro) as volume_total_m3,
-               (quantidade_atual <= estoque_minimo) as alerta_estoque
+               (quantidade_atual * capacidade_cilindro) AS volume_total_m3,
+               (quantidade_atual <= estoque_minimo) AS alerta_estoque
         FROM gases_estoque 
-        ORDER BY tipo_gas ASC
+        ORDER BY usa_manifold DESC, tipo_gas ASC
     `;
     db.query(query, (err, results) => {
         if (err) return res.status(500).json({ error: err.message });
@@ -4219,25 +4277,29 @@ app.get('/api/gases', permitirApenas(['admin', 'coordenador', 'tecnico', 'usuari
 
 // 4. Cadastrar Novo Tipo de Gás
 app.post('/api/gases', permitirApenas(['admin', 'coordenador']), (req, res) => {
-    const { tipo_gas, capacidade_cilindro, estoque_minimo } = req.body;
+    const { tipo_gas, capacidade_cilindro, estoque_minimo, usa_manifold } = req.body;
     if (!tipo_gas || !capacidade_cilindro) {
         return res.status(400).json({ error: "O nome do gás e a capacidade são obrigatórios." });
     }
 
-    const query = `INSERT INTO gases_estoque (tipo_gas, capacidade_cilindro, estoque_minimo, quantidade_atual) VALUES (?, ?, ?, 0)`;
-    db.query(query, [tipo_gas.trim(), Number(capacidade_cilindro), Number(estoque_minimo || 5)], (err, result) => {
+    const query = `
+        INSERT INTO gases_estoque (tipo_gas, capacidade_cilindro, estoque_minimo, quantidade_atual, quantidade_vazios, usa_manifold) 
+        VALUES (?, ?, ?, 0, 0, ?)
+    `;
+    db.query(query, [tipo_gas.trim(), Number(capacidade_cilindro), Number(estoque_minimo || 5), usa_manifold ? 1 : 0], (err, result) => {
         if (err) return res.status(500).json({ error: err.message });
         res.status(201).json({ message: "Tipo de gás cadastrado com sucesso!", id: result.insertId });
     });
 });
 
-// 5. Registrar Compra / Entrada com Comprovante (Canhoto / NF) - CORRIGIDO
+// 5. Registrar Compra / Entrada com Comprovante (e abatimento de cascos vazios devolvidos)
 app.post('/api/gases/entrada', permitirApenas(['admin', 'coordenador', 'tecnico']), uploadDocumento.single('comprovante_pdf'), (req, res) => {
-    const { tipo_gas_id, quantidade_cilindros, valor_unitario_cilindro, tecnico_nome, observacao } = req.body;
-    
-    // Converte vírgula para ponto e assegura número válido
+    const { tipo_gas_id, quantidade_cilindros, valor_unitario_cilindro, fornecedor_id, numero_nf, cascos_devolvidos, tecnico_nome, observacao } = req.body;
+
     const qtd_entrada = Number(quantidade_cilindros || 0);
+    const qtd_devolvidos = Number(cascos_devolvidos ?? qtd_entrada); // Por padrão, troca 1x1 com o caminhão
     const v_unitario = Number(String(valor_unitario_cilindro || '0').replace(',', '.')) || 0;
+    const v_forn_id = fornecedor_id && fornecedor_id !== '' ? Number(fornecedor_id) : null;
     const url_comprovante = req.file ? `/uploads/${req.file.filename}` : null;
     const obsSanitizada = observacao ? String(observacao).trim().slice(0, 500) : "Entrada de lote recebido do fornecedor.";
 
@@ -4250,44 +4312,43 @@ app.post('/api/gases/entrada', permitirApenas(['admin', 'coordenador', 'tecnico'
 
         const queryUpdate = `
             UPDATE gases_estoque 
-            SET quantidade_atual = quantidade_atual + ?, 
+            SET quantidade_atual = quantidade_atual + ?,
+                quantidade_vazios = GREATEST(0, quantidade_vazios - ?),
                 valor_ultimo_cilindro = IF(? > 0, ?, valor_ultimo_cilindro) 
             WHERE id = ?
         `;
-        conn.query(queryUpdate, [qtd_entrada, v_unitario, v_unitario, Number(tipo_gas_id)], (errUp) => {
+        conn.query(queryUpdate, [qtd_entrada, qtd_devolvidos, v_unitario, v_unitario, Number(tipo_gas_id)], (errUp) => {
             if (errUp) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUp.message }); });
 
             const queryHist = `
                 INSERT INTO gases_movimentacoes 
-                (tipo_gas_id, tipo_movimentacao, quantidade_cilindros, valor_unitario_cilindro, tecnico_responsavel, observacao, url_comprovante, data_movimentacao) 
-                VALUES (?, 'Entrada', ?, ?, ?, ?, ?, NOW())
+                (tipo_gas_id, tipo_movimentacao, quantidade_cilindros, valor_unitario_cilindro, fornecedor_id, numero_nf, tecnico_responsavel, observacao, url_comprovante, data_movimentacao) 
+                VALUES (?, 'Entrada', ?, ?, ?, ?, ?, ?, ?, NOW())
             `;
-            conn.query(queryHist, [
-                Number(tipo_gas_id), 
-                qtd_entrada, 
-                v_unitario, 
-                tecnico_nome || 'Sistema', 
-                obsSanitizada, 
-                url_comprovante
-            ], (errHist) => {
-                if (errHist) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errHist.message }); });
+            conn.query(
+                queryHist,
+                [Number(tipo_gas_id), qtd_entrada, v_unitario, v_forn_id, numero_nf || null, tecnico_nome || 'Sistema', obsSanitizada, url_comprovante],
+                (errHist) => {
+                    if (errHist) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errHist.message }); });
 
-                conn.commit((errCommit) => {
-                    if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
-                    conn.release();
-                    res.json({ message: "Compra e canhoto registrados com sucesso! 🛒📄" });
-                });
-            });
+                    conn.commit((errCommit) => {
+                        if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
+                        conn.release();
+                        res.json({ message: "Entrada e canhoto registrados com sucesso!" });
+                    });
+                }
+            );
         });
     });
 });
 
 // 6. Registrar Consumo Avulso / Envio para Setor Hospitalar
 app.post('/api/gases/consumo', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
-    const { tipo_gas_id, quantidade_cilindros, setor_destino_id, tecnico_nome, observacao } = req.body;
+    const { tipo_gas_id, quantidade_cilindros, setor_destino_id, troca_por_vazio, tecnico_nome, observacao } = req.body;
     const qtd_baixa = Number(quantidade_cilindros || 1);
     const v_setor_id = setor_destino_id && setor_destino_id !== "" ? Number(setor_destino_id) : null;
-    const obsSanitizada = observacao ? String(observacao).trim().slice(0, 500) : "Troca/Envio individual de cilindro.";
+    const retornouVazio = troca_por_vazio === true || troca_por_vazio === 'true' || troca_por_vazio === 1;
+    const obsSanitizada = observacao ? String(observacao).trim().slice(0, 500) : "Envio de cilindro para setor.";
 
     if (!tipo_gas_id || qtd_baixa <= 0) {
         return res.status(400).json({ error: "Selecione o gás e informe uma quantidade válida." });
@@ -4303,58 +4364,140 @@ app.post('/api/gases/consumo', permitirApenas(['admin', 'coordenador', 'tecnico'
 
             const estoque = results[0];
             if (estoque.quantidade_atual < qtd_baixa) {
-                return conn.rollback(() => { 
-                    conn.release(); 
-                    res.status(400).json({ error: `Estoque insuficiente! Saldo atual na central: ${estoque.quantidade_atual} cilindros.` }); 
+                return conn.rollback(() => {
+                    conn.release();
+                    res.status(400).json({ error: `Estoque insuficiente! Saldo cheio na central: ${estoque.quantidade_atual} cilindros.` });
                 });
             }
 
-            conn.query("UPDATE gases_estoque SET quantidade_atual = quantidade_atual - ? WHERE id = ?", [qtd_baixa, Number(tipo_gas_id)], (errUp) => {
+            const sqlEstoque = retornouVazio
+                ? "UPDATE gases_estoque SET quantidade_atual = quantidade_atual - ?, quantidade_vazios = quantidade_vazios + ? WHERE id = ?"
+                : "UPDATE gases_estoque SET quantidade_atual = quantidade_atual - ? WHERE id = ?";
+            const paramsEstoque = retornouVazio ? [qtd_baixa, qtd_baixa, Number(tipo_gas_id)] : [qtd_baixa, Number(tipo_gas_id)];
+
+            conn.query(sqlEstoque, paramsEstoque, (errUp) => {
                 if (errUp) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUp.message }); });
 
+                const logObs = retornouVazio ? `[TROCA 1x1 COM CASCO VAZIO] ${obsSanitizada}` : obsSanitizada;
                 const queryHist = `
                     INSERT INTO gases_movimentacoes 
                     (tipo_gas_id, tipo_movimentacao, quantidade_cilindros, valor_unitario_cilindro, setor_destino_id, tecnico_responsavel, observacao, data_movimentacao) 
                     VALUES (?, 'Saida', ?, ?, ?, ?, ?, NOW())
                 `;
-                conn.query(queryHist, [
-                    Number(tipo_gas_id), 
-                    qtd_baixa, 
-                    estoque.valor_ultimo_cilindro || 0, 
-                    v_setor_id, 
-                    tecnico_nome || 'Técnico', 
-                    obsSanitizada
-                ], (errHist) => {
-                    if (errHist) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errHist.message }); });
+                conn.query(
+                    queryHist,
+                    [Number(tipo_gas_id), qtd_baixa, estoque.valor_ultimo_cilindro || 0, v_setor_id, tecnico_nome || 'Técnico', logObs],
+                    (errHist) => {
+                        if (errHist) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errHist.message }); });
 
-                    conn.commit((errCommit) => {
-                        if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
-                        conn.release();
-                        res.json({ message: "Envio/baixa de cilindro registrada com sucesso! 🏥✅" });
-                    });
-                });
+                        conn.commit((errCommit) => {
+                            if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
+                            conn.release();
+                            res.json({ message: "Envio/baixa de cilindro registrada com sucesso!" });
+                        });
+                    }
+                );
             });
         });
     });
 });
 
-// 7. Histórico de Movimentações (com suporte a setor e duração de carga)
+// 7. Retorno de Casco Vazio de Setor para a Central
+app.post('/api/gases/retorno-vazio', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
+    const { tipo_gas_id, quantidade_cilindros, setor_origem_id, tecnico_nome, observacao } = req.body;
+    const qtd = Number(quantidade_cilindros || 1);
+    if (!tipo_gas_id || qtd <= 0) return res.status(400).json({ error: "Dados inválidos." });
+
+    db.beginTransaction((err, conn) => {
+        if (err) return res.status(500).json({ error: err.message });
+
+        conn.query("UPDATE gases_estoque SET quantidade_vazios = quantidade_vazios + ? WHERE id = ?", [qtd, Number(tipo_gas_id)], (errUp) => {
+            if (errUp) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUp.message }); });
+
+            const queryHist = `
+                INSERT INTO gases_movimentacoes 
+                (tipo_gas_id, tipo_movimentacao, quantidade_cilindros, valor_unitario_cilindro, setor_destino_id, tecnico_responsavel, observacao, data_movimentacao) 
+                VALUES (?, 'Retorno_Vazio', ?, 0, ?, ?, ?, NOW())
+            `;
+            conn.query(
+                queryHist,
+                [Number(tipo_gas_id), qtd, setor_origem_id ? Number(setor_origem_id) : null, tecnico_nome || 'Técnico', observacao || 'Recolhimento de casco vazio do setor'],
+                (errHist) => {
+                    if (errHist) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errHist.message }); });
+
+                    conn.commit((errCommit) => {
+                        if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
+                        conn.release();
+                        res.json({ message: "Casco vazio recolhido para a central!" });
+                    });
+                }
+            );
+        });
+    });
+});
+
+// 8. Histórico de Movimentações
 app.get('/api/gases/historico', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
     const query = `
         SELECT m.*, 
                g.tipo_gas, 
                g.capacidade_cilindro,
                s.nome AS setor_nome,
-               (m.quantidade_cilindros * m.valor_unitario_cilindro) as custo_total_movimentacao
+               COALESCE(f.nome_fantasia, f.razao_social) AS fornecedor_nome,
+               (m.quantidade_cilindros * m.valor_unitario_cilindro) AS custo_total_movimentacao
         FROM gases_movimentacoes m
         JOIN gases_estoque g ON m.tipo_gas_id = g.id
         LEFT JOIN setores s ON m.setor_destino_id = s.id
-        ORDER BY m.data_movimentacao DESC
+        LEFT JOIN fornecedores f ON m.fornecedor_id = f.id
+        ORDER BY m.data_movimentacao DESC, m.id DESC
         LIMIT 100
     `;
     db.query(query, (err, results) => {
         if (err) return res.status(500).json({ error: err.message });
         res.json(results || []);
+    });
+});
+
+// 9. Estornar Movimentação Lançada por Engano
+app.delete('/api/gases/movimentacoes/:id', permitirApenas(['admin', 'coordenador']), (req, res) => {
+    const { id } = req.params;
+
+    db.beginTransaction((err, conn) => {
+        if (err) return res.status(500).json({ error: err.message });
+
+        conn.query("SELECT * FROM gases_movimentacoes WHERE id = ?", [id], (errSel, rows) => {
+            if (errSel || rows.length === 0) {
+                return conn.rollback(() => { conn.release(); res.status(404).json({ error: "Movimentação não encontrada." }); });
+            }
+
+            const mov = rows[0];
+            let sqlEstorno = null;
+            if (mov.tipo_movimentacao === 'Entrada') {
+                sqlEstorno = "UPDATE gases_estoque SET quantidade_atual = GREATEST(0, quantidade_atual - ?) WHERE id = ?";
+            } else if (mov.tipo_movimentacao === 'Saida') {
+                sqlEstorno = "UPDATE gases_estoque SET quantidade_atual = quantidade_atual + ?, quantidade_vazios = GREATEST(0, quantidade_vazios - ?) WHERE id = ?";
+            } else if (mov.tipo_movimentacao === 'Retorno_Vazio') {
+                sqlEstorno = "UPDATE gases_estoque SET quantidade_vazios = GREATEST(0, quantidade_vazios - ?) WHERE id = ?";
+            }
+
+            const paramsEstorno = mov.tipo_movimentacao === 'Saida'
+                ? [mov.quantidade_cilindros, mov.quantidade_cilindros, mov.tipo_gas_id]
+                : [mov.quantidade_cilindros, mov.tipo_gas_id];
+
+            conn.query(sqlEstorno, paramsEstorno, (errUp) => {
+                if (errUp) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUp.message }); });
+
+                conn.query("DELETE FROM gases_movimentacoes WHERE id = ?", [id], (errDel) => {
+                    if (errDel) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errDel.message }); });
+
+                    conn.commit((errCommit) => {
+                        if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
+                        conn.release();
+                        res.json({ message: "Movimentação estornada e saldo recalculado!" });
+                    });
+                });
+            });
+        });
     });
 });
 
