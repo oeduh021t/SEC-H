@@ -4518,12 +4518,14 @@ app.get('/api/itens-estoque', permitirApenas(['admin', 'coordenador', 'tecnico',
     });
 });
 
-// 1. Listar todas as solicitações (com dados fiscais, status de boletos e JSON de itens)
+// 1. Listar todas as solicitações (com dados fiscais, status de boletos, anexos, hierarquia de setor e JSON de itens)
 app.get('/api/solicitacoes-compra', permitirApenas(['admin', 'coordenador', 'tecnico', 'usuario']), (req, res) => {
     const query = `
         SELECT 
             sc.*, 
-            s.nome AS setor_nome, 
+            s.nome AS setor_nome,
+            sp.nome AS setor_pai_nome,
+            CONCAT_WS(' > ', sav.nome, sp.nome, s.nome) AS setor_completo,
             f.nome_fantasia AS fornecedor_nome, 
             e.nome AS equipamento_nome, e.patrimonio AS equipamento_patrimonio,
             u.nome AS solicitante_nome,
@@ -4531,6 +4533,7 @@ app.get('/api/solicitacoes-compra', permitirApenas(['admin', 'coordenador', 'tec
             nf.valor_total AS nf_valor_total,
             nf.url_danfe AS nf_url_danfe,
             nf.status AS nf_status,
+            (SELECT COUNT(*) FROM solicitacoes_compra_anexos sca WHERE sca.solicitacao_id = sc.id) AS total_anexos,
             (SELECT COUNT(*) FROM boletos b WHERE b.nota_fiscal_id = nf.id) AS total_boletos,
             (SELECT COUNT(*) FROM boletos b WHERE b.nota_fiscal_id = nf.id AND b.status_pagamento != 'Pago' AND b.data_vencimento < CURDATE()) AS boletos_atrasados,
             (SELECT COUNT(*) FROM boletos b WHERE b.nota_fiscal_id = nf.id AND b.status_pagamento != 'Pago' AND b.data_vencimento BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 5 DAY)) AS boletos_vencendo_breve,
@@ -4553,6 +4556,8 @@ app.get('/api/solicitacoes-compra', permitirApenas(['admin', 'coordenador', 'tec
             ) AS itens_json
         FROM solicitacoes_compra sc
         LEFT JOIN setores s ON sc.setor_id = s.id
+        LEFT JOIN setores sp ON s.setor_pai_id = sp.id
+        LEFT JOIN setores sav ON sp.setor_pai_id = sav.id
         LEFT JOIN fornecedores f ON sc.fornecedor_id = f.id
         LEFT JOIN equipamentos e ON sc.equipamento_id = e.id
         LEFT JOIN usuarios u ON sc.solicitante_id = u.id
@@ -4581,13 +4586,17 @@ app.get('/api/solicitacoes-compra/:id', permitirApenas(['admin', 'coordenador', 
     const queryHeader = `
         SELECT 
             sc.*, 
-            s.nome AS setor_nome, 
+            s.nome AS setor_nome,
+            sp.nome AS setor_pai_nome,
+            CONCAT_WS(' > ', sav.nome, sp.nome, s.nome) AS setor_completo,
             f.nome_fantasia AS fornecedor_nome, f.cnpj AS fornecedor_cnpj, f.telefone AS fornecedor_telefone,
             e.nome AS equipamento_nome, e.patrimonio AS equipamento_patrimonio, e.modelo AS equipamento_modelo,
             u.nome AS solicitante_nome,
             IFNULL(sc.nota_fiscal_numero, nf.numero_nf) AS nota_fiscal_numero, nf.chave_acesso AS nota_fiscal_chave
         FROM solicitacoes_compra sc
         LEFT JOIN setores s ON sc.setor_id = s.id
+        LEFT JOIN setores sp ON s.setor_pai_id = sp.id
+        LEFT JOIN setores sav ON sp.setor_pai_id = sav.id
         LEFT JOIN fornecedores f ON sc.fornecedor_id = f.id
         LEFT JOIN equipamentos e ON sc.equipamento_id = e.id
         LEFT JOIN usuarios u ON sc.solicitante_id = u.id
@@ -4622,8 +4631,8 @@ app.post('/api/solicitacoes-compra', permitirApenas(['admin', 'coordenador', 'te
 
         const queryHeader = `
             INSERT INTO solicitacoes_compra 
-            (setor_id, fornecedor_id, equipamento_id, chamado_id, solicitante_id, urgencia, motivo, nota_fiscal_id, orcamento_externo_id, status, data_solicitacao) 
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pendente', NOW())
+            (setor_id, fornecedor_id, equipamento_id, chamado_id, solicitante_id, urgencia, motivo, nota_fiscal_id, orcamento_externo_id, status, estoque_alimentado, data_solicitacao) 
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pendente', 0, NOW())
         `;
 
         const v_setor = setor_id && setor_id !== "" ? Number(setor_id) : null;
@@ -4730,7 +4739,7 @@ app.put('/api/solicitacoes-compra/:id', permitirApenas(['admin', 'coordenador', 
     });
 });
 
-// 5. Alterar Status com Baixa no Estoque (Incremento ou Novo Cadastro) + Histórico + Notificação OS
+// 5. Alterar Status com Trava Anti-Duplicidade no Estoque + Histórico + Notificação OS
 app.patch('/api/solicitacoes-compra/:id/status', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
     const { id } = req.params;
     const { status, usuario_id, valor_real, nota_fiscal_numero, alimentar_estoque } = req.body;
@@ -4738,42 +4747,50 @@ app.patch('/api/solicitacoes-compra/:id/status', permitirApenas(['admin', 'coord
     db.beginTransaction((err, conn) => {
         if (err) return res.status(500).json({ error: err.message });
 
-        let campos = ['status = ?'];
-        let params = [status];
+        conn.query("SELECT chamado_id, nota_fiscal_id, setor_id, COALESCE(estoque_alimentado, 0) AS estoque_alimentado FROM solicitacoes_compra WHERE id = ? FOR UPDATE", [id], (errSol, resSol) => {
+            if (errSol || resSol.length === 0) {
+                return conn.rollback(() => { conn.release(); res.status(errSol ? 500 : 404).json({ error: errSol ? errSol.message : "Solicitação não encontrada." }); });
+            }
 
-        if (valor_real !== undefined && valor_real !== null && valor_real !== '') {
-            campos.push('valor_real = ?');
-            params.push(Number(String(valor_real).replace(',', '.')));
-        }
+            const dadosSol = resSol[0];
+            const chamadoVinculadoId = dadosSol.chamado_id;
+            const nfIdVinculada = dadosSol.nota_fiscal_id;
+            const jaAlimentou = Number(dadosSol.estoque_alimentado) === 1;
+            const deveAlimentarAgora = (status === 'Entregue' || status === 'Comprado') && alimentar_estoque !== false && !jaAlimentou;
 
-        if (nota_fiscal_numero !== undefined && nota_fiscal_numero !== null) {
-            campos.push('nota_fiscal_numero = ?');
-            params.push(String(nota_fiscal_numero).trim());
-        }
+            let campos = ['status = ?'];
+            let params = [status];
 
-        if (status === 'Financeiro') {
-            campos.push('user_financeiro_id = ?', 'data_financeiro = NOW()');
-            params.push(usuario_id);
-        } else if (status === 'Diretoria' || status === 'Aprovado') {
-            campos.push('user_diretoria_id = ?', 'data_diretoria = NOW()');
-            params.push(usuario_id);
-        }
+            if (valor_real !== undefined && valor_real !== null && valor_real !== '') {
+                campos.push('valor_real = ?');
+                params.push(Number(String(valor_real).replace(',', '.')));
+            }
 
-        params.push(id);
-        const queryUpdate = `UPDATE solicitacoes_compra SET ${campos.join(', ')} WHERE id = ?`;
+            if (nota_fiscal_numero !== undefined && nota_fiscal_numero !== null) {
+                campos.push('nota_fiscal_numero = ?');
+                params.push(String(nota_fiscal_numero).trim());
+            }
 
-        conn.query(queryUpdate, params, (errUp) => {
-            if (errUp) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUp.message }); });
+            if (deveAlimentarAgora) {
+                campos.push('estoque_alimentado = 1');
+            }
 
-            conn.query("SELECT chamado_id, nota_fiscal_id, setor_id FROM solicitacoes_compra WHERE id = ?", [id], (errSol, resSol) => {
-                if (errSol) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errSol.message }); });
+            if (status === 'Financeiro') {
+                campos.push('user_financeiro_id = ?', 'data_financeiro = NOW()');
+                params.push(usuario_id);
+            } else if (status === 'Diretoria' || status === 'Aprovado') {
+                campos.push('user_diretoria_id = ?', 'data_diretoria = NOW()');
+                params.push(usuario_id);
+            }
 
-                const dadosSol = resSol[0] || {};
-                const chamadoVinculadoId = dadosSol.chamado_id;
-                const nfIdVinculada = dadosSol.nota_fiscal_id;
+            params.push(id);
+            const queryUpdate = `UPDATE solicitacoes_compra SET ${campos.join(', ')} WHERE id = ?`;
 
-                const finalizarTransacao = () => {
-                    if ((status === 'Entregue' || status === 'Comprado') && chamadoVinculadoId) {
+            conn.query(queryUpdate, params, (errUp) => {
+                if (errUp) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUp.message }); });
+
+                const finalizarTransacao = (msgEstoque) => {
+                    if ((status === 'Entregue' || status === 'Comprado') && chamadoVinculadoId && deveAlimentarAgora) {
                         const nfTexto = nota_fiscal_numero ? ` (NF: #${nota_fiscal_numero})` : '';
                         const msgAvisoOS = `🔔 [PEÇA DISPONÍVEL] O material solicitado na Compra #${id}${nfTexto} foi entregue/comprado e creditado no Almoxarifado!`;
                         const qAviso = `INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro) VALUES (?, 'Almoxarifado', ?, 'Em Atendimento', NOW())`;
@@ -4784,33 +4801,30 @@ app.patch('/api/solicitacoes-compra/:id/status', permitirApenas(['admin', 'coord
                             conn.commit((errCommit) => {
                                 if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
                                 conn.release();
-                                res.json({ message: `Status alterado para ${status}, estoque alimentado e OS #${chamadoVinculadoId} notificada! 📦✅` });
+                                res.json({ message: `Status alterado para ${status}, ${msgEstoque} e OS #${chamadoVinculadoId} notificada! 📦✅` });
                             });
                         });
                     } else {
                         conn.commit((errCommit) => {
                             if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
                             conn.release();
-                            res.json({ message: `Status alterado para ${status} e estoque alimentado com sucesso! 📦✅` });
+                            res.json({ message: `Status alterado para ${status} (${msgEstoque}).` });
                         });
                     }
                 };
 
-                // Executa se o status for Comprado ou Entregue e a opção estiver marcada
-                if ((status === 'Entregue' || status === 'Comprado') && alimentar_estoque !== false) {
-                    // Busca TODOS os itens do pedido (inclusive avulsos sem insumo_id)
+                if (deveAlimentarAgora) {
                     conn.query("SELECT * FROM solicitacoes_compra_itens WHERE solicitacao_id = ?", [id], (errItens, itensPedido) => {
                         if (errItens) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errItens.message }); });
 
                         if (!itensPedido || itensPedido.length === 0) {
-                            return finalizarTransacao();
+                            return finalizarTransacao("sem itens para creditar");
                         }
 
-                        // Processador sequencial seguro
                         let index = 0;
                         const processarProximoItem = () => {
                             if (index >= itensPedido.length) {
-                                return finalizarTransacao();
+                                return finalizarTransacao("estoque alimentado com sucesso");
                             }
 
                             const itemAtual = itensPedido[index];
@@ -4838,7 +4852,6 @@ app.patch('/api/solicitacoes-compra/:id/status', permitirApenas(['admin', 'coord
                             };
 
                             if (itemAtual.insumo_id) {
-                                // 1. Item já existia no catálogo -> Atualiza Saldo e Preço
                                 const sqlEstoque = `
                                     UPDATE itens_estoque 
                                     SET quantidade = quantidade + ?,
@@ -4851,7 +4864,6 @@ app.patch('/api/solicitacoes-compra/:id/status', permitirApenas(['admin', 'coord
                                     creditarEntradaNoItem(Number(itemAtual.insumo_id));
                                 });
                             } else {
-                                // 2. Item avulso -> Cadastra no almoxarifado automaticamente
                                 const sqlNovoItem = `
                                     INSERT INTO itens_estoque (nome, descricao, quantidade, valor_unitario, estoque_minimo, data_cadastro, data_atualizacao)
                                     VALUES (?, ?, ?, ?, 5, NOW(), NOW())
@@ -4861,7 +4873,6 @@ app.patch('/api/solicitacoes-compra/:id/status', permitirApenas(['admin', 'coord
 
                                     const novoItemId = resInsItem.insertId;
 
-                                    // Vincula o id gerado de volta na linha do pedido
                                     conn.query("UPDATE solicitacoes_compra_itens SET insumo_id = ? WHERE id = ?", [novoItemId, itemAtual.id], () => {
                                         creditarEntradaNoItem(novoItemId);
                                     });
@@ -4872,7 +4883,10 @@ app.patch('/api/solicitacoes-compra/:id/status', permitirApenas(['admin', 'coord
                         processarProximoItem();
                     });
                 } else {
-                    finalizarTransacao();
+                    const infoTrava = jaAlimentou && (status === 'Entregue' || status === 'Comprado')
+                        ? "estoque já havia sido creditado anteriormente — duplicidade evitada"
+                        : "sem movimentação de estoque";
+                    finalizarTransacao(infoTrava);
                 }
             });
         });
@@ -4929,14 +4943,12 @@ app.post('/api/solicitacoes-compra/:id/anexos', permitirApenas(['admin', 'coorde
         return res.status(400).json({ error: "Nenhum arquivo enviado." });
     }
 
-    // 3 valores mapeados
     const values = req.files.map(file => [
         Number(id),
         file.originalname,
         `/uploads/${file.filename}`
     ]);
 
-    // 3 colunas declaradas (data_upload preenche automaticamente com current_timestamp())
     const query = `INSERT INTO solicitacoes_compra_anexos (solicitacao_id, nome_original, arquivo_nome) VALUES ?`;
 
     db.query(query, [values], (err, result) => {

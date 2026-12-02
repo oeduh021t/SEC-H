@@ -10,8 +10,11 @@ const SolicitacaoCompras = () => {
   const [orcamentosExternos, setOrcamentosExternos] = useState([]);
   const [loading, setLoading] = useState(true);
   const [exportando, setExportando] = useState(false);
+
+  // Filtros
   const [busca, setBusca] = useState('');
   const [filtroStatus, setFiltroStatus] = useState('Todos');
+  const [filtroSetor, setFiltroSetor] = useState('Todos');
   const [itemExpandidoId, setItemExpandidoId] = useState(null);
 
   // Paginação
@@ -38,7 +41,8 @@ const SolicitacaoCompras = () => {
     status: '',
     valor_real: '',
     nota_fiscal_numero: '',
-    alimentar_estoque: true
+    alimentar_estoque: true,
+    estoque_ja_alimentado: false
   });
   
   // Lista dinâmica de itens
@@ -53,6 +57,39 @@ const SolicitacaoCompras = () => {
   const obterUsuario = () => {
     const savedUser = localStorage.getItem('user');
     return savedUser ? JSON.parse(savedUser) : null;
+  };
+
+  const podeExcluir = ['admin', 'coordenador'].includes(obterUsuario()?.nivel || '');
+
+  // Monta a hierarquia completa do setor (Ex: Prédio > Vestiário > Feminino)
+  const formatarSetorHierarquico = (setorObj) => {
+    if (!setorObj) return '';
+    if (setorObj.setor_completo) return setorObj.setor_completo;
+    if (setorObj.setor_pai_nome) return `${setorObj.setor_pai_nome} > ${setorObj.nome}`;
+
+    const caminho = [setorObj.nome];
+    let atual = setorObj;
+    const visitados = new Set([atual.id]);
+
+    while (atual?.setor_pai_id && !visitados.has(atual.setor_pai_id)) {
+      visitados.add(atual.setor_pai_id);
+      const pai = setores.find(st => Number(st.id) === Number(atual.setor_pai_id));
+      if (!pai) break;
+      caminho.unshift(pai.nome);
+      atual = pai;
+    }
+    return caminho.join(' > ');
+  };
+
+  const obterNomeSetorSolicitacao = (sol) => {
+    if (!sol) return 'Setor Geral';
+    if (sol.setor_completo) return sol.setor_completo;
+    if (sol.setor_pai_nome) return `${sol.setor_pai_nome} > ${sol.setor_nome}`;
+    if (sol.setor_id) {
+      const encontrado = setores.find(st => Number(st.id) === Number(sol.setor_id));
+      if (encontrado) return formatarSetorHierarquico(encontrado);
+    }
+    return sol.setor_nome || 'Setor Geral';
   };
 
   const carregarDados = async () => {
@@ -163,6 +200,46 @@ const SolicitacaoCompras = () => {
     }
   };
 
+  // Importa fornecedor, equipamento e itens ao selecionar um Orçamento Externo
+  const handleSelecionarOrcamentoExterno = async (novoOrcId) => {
+    setOrcamentoExternoId(novoOrcId);
+    if (!novoOrcId) return;
+
+    const orcResumo = orcamentosExternos.find(o => String(o.id) === String(novoOrcId));
+    if (orcResumo) {
+      if (orcResumo.fornecedor_id && !fornecedorId) setFornecedorId(String(orcResumo.fornecedor_id));
+      if (orcResumo.equipamento_id && !equipamentoId) setEquipamentoId(String(orcResumo.equipamento_id));
+    }
+
+    try {
+      const headers = { 'x-usuario-nivel': obterUsuario()?.nivel || '' };
+      const res = await fetch(`${API_URL}/orcamentos-externos/${novoOrcId}`, { headers });
+      if (!res.ok) return;
+      const detalhes = await res.json();
+
+      if (detalhes.fornecedor_id) setFornecedorId(String(detalhes.fornecedor_id));
+      if (detalhes.equipamento_id) setEquipamentoId(String(detalhes.equipamento_id));
+
+      if (Array.isArray(detalhes.itens) && detalhes.itens.length > 0) {
+        const desejaImportar = window.confirm(
+          `O orçamento ${detalhes.codigo_orcamento || '#' + novoOrcId} possui ${detalhes.itens.length} item(ns). Deseja importar esses itens e valores para a solicitação?`
+        );
+        if (desejaImportar) {
+          setItens(
+            detalhes.itens.map(it => ({
+              insumo_id: it.insumo_id || '',
+              descricao: it.descricao || it.nome || '',
+              quantidade: Number(it.quantidade || 1),
+              valor_estimado: Number(it.valor_unitario || it.valor_estimado || 0)
+            }))
+          );
+        }
+      }
+    } catch (e) {
+      console.error("Erro ao importar itens do orçamento:", e);
+    }
+  };
+
   const handleAdicionarItem = () => {
     setItens([...itens, { insumo_id: '', descricao: '', quantidade: 1, valor_estimado: 0 }]);
   };
@@ -259,6 +336,10 @@ const SolicitacaoCompras = () => {
       });
       if (res.ok) {
         setAnexosExistentes(prev => prev.filter(a => a.id !== anexoId));
+        carregarDados();
+      } else {
+        const err = await res.json();
+        alert(`Erro: ${err.error || 'Sem permissão para excluir anexo.'}`);
       }
     } catch (e) {
       alert("Erro ao excluir anexo.");
@@ -268,12 +349,15 @@ const SolicitacaoCompras = () => {
   const handleAlterarStatus = (id, novoStatus) => {
     if (novoStatus === 'Comprado' || novoStatus === 'Entregue') {
       const solicitacaoAtual = solicitacoes.find(s => s.id === id);
+      const jaAlimentou = Number(solicitacaoAtual?.estoque_alimentado) === 1;
+
       setDadosBaixa({
         id,
         status: novoStatus,
         valor_real: solicitacaoAtual?.valor_real || solicitacaoAtual?.valor_total_calculado || '',
         nota_fiscal_numero: solicitacaoAtual?.nota_fiscal_numero || '',
-        alimentar_estoque: true
+        alimentar_estoque: !jaAlimentou,
+        estoque_ja_alimentado: jaAlimentou
       });
       setModalBaixaAberta(true);
       return;
@@ -300,7 +384,8 @@ const SolicitacaoCompras = () => {
         setModalBaixaAberta(false);
         carregarDados();
       } else {
-        alert("Não foi possível alterar o status.");
+        const err = await res.json();
+        alert(`Erro: ${err.error || 'Não foi possível alterar o status.'}`);
       }
     } catch (err) {
       console.error(err);
@@ -320,6 +405,9 @@ const SolicitacaoCompras = () => {
       if (res.ok) {
         alert("Solicitação removida com sucesso.");
         carregarDados();
+      } else {
+        const err = await res.json();
+        alert(`Erro: ${err.error || 'Sem permissão para excluir.'}`);
       }
     } catch (err) {
       alert("Erro ao excluir solicitação.");
@@ -426,9 +514,12 @@ const SolicitacaoCompras = () => {
 
   const solicitacoesFiltradas = solicitacoes.filter(s => {
     const t = busca.toLowerCase();
+    const setorHierarquico = obterNomeSetorSolicitacao(s).toLowerCase();
+
     const bateBusca = (
       (s.solicitante_nome && s.solicitante_nome.toLowerCase().includes(t)) ||
       (s.setor_nome && s.setor_nome.toLowerCase().includes(t)) ||
+      setorHierarquico.includes(t) ||
       (s.fornecedor_nome && s.fornecedor_nome.toLowerCase().includes(t)) ||
       (s.equipamento_nome && s.equipamento_nome.toLowerCase().includes(t)) ||
       (s.motivo && s.motivo.toLowerCase().includes(t)) ||
@@ -436,12 +527,18 @@ const SolicitacaoCompras = () => {
       String(s.id).includes(t)
     );
     const bateStatus = filtroStatus === 'Todos' || s.status === filtroStatus;
-    return bateBusca && bateStatus;
+    const bateSetor = filtroSetor === 'Todos' || String(s.setor_id) === String(filtroSetor);
+    return bateBusca && bateStatus && bateSetor;
   });
 
+  // Métricas consolidadas
   const totalGeralEstimado = solicitacoes.reduce((acc, s) => acc + Number(s.valor_total_calculado || 0), 0);
   const totalPendentes = solicitacoes.filter(s => s.status === 'Pendente').length;
-  const totalComprados = solicitacoes.filter(s => s.status === 'Comprado' || s.status === 'Entregue').length;
+  const solicitacoesConcluidas = solicitacoes.filter(s => s.status === 'Comprado' || s.status === 'Entregue');
+  const totalRealPago = solicitacoesConcluidas.reduce((acc, s) => {
+    const vReal = Number(s.valor_real || 0);
+    return acc + (vReal > 0 ? vReal : Number(s.valor_total_calculado || 0));
+  }, 0);
 
   const subtotalModal = itens.reduce((acc, it) => acc + (Number(it.quantidade || 0) * Number(String(it.valor_estimado || 0).replace(',', '.'))), 0);
 
@@ -449,10 +546,15 @@ const SolicitacaoCompras = () => {
   const indexInicio = (paginaAtual - 1) * itensPorPagina;
   const solicitacoesPaginadas = solicitacoesFiltradas.slice(indexInicio, indexInicio + itensPorPagina);
 
-  // Equipamentos filtrados pelo setor selecionado no modal (compatível com setor_id ou id_setor)
+  // Equipamentos filtrados pelo setor selecionado no modal
   const equipamentosDoSetor = setorId
     ? equipamentos.filter(eq => String(eq.setor_id || eq.id_setor || '') === String(setorId))
     : [];
+
+  // Setores ordenados hierarquicamente
+  const setoresOrdenadosHierarquia = [...setores]
+    .map(s => ({ ...s, labelCompleto: formatarSetorHierarquico(s) }))
+    .sort((a, b) => a.labelCompleto.localeCompare(b.labelCompleto));
 
   if (loading) return <div className="p-10 text-center font-bold text-slate-400 uppercase text-xs animate-pulse">Carregando solicitações de compras...</div>;
 
@@ -502,7 +604,7 @@ const SolicitacaoCompras = () => {
           <button
             onClick={handleExportarExcel}
             disabled={exportando}
-            className="bg-emerald-600 hover:bg-emerald-700 text-white px-5 py-3 rounded-2xl font-black text-xs uppercase tracking-wider transition-all shadow-md active:scale-95 flex items-center gap-2 disabled:opacity-50"
+            className="bg-emerald-600 hover:bg-emerald-700 text-white px-5 py-3 rounded-2xl font-black text-xs uppercase tracking-wider transition-all shadow-md active:scale-95 flex items-center gap-2 disabled:opacity-50 cursor-pointer"
             title="Exportar requisições em planilha"
           >
             <span>📊</span> {exportando ? "..." : "Exportar Excel"}
@@ -510,15 +612,15 @@ const SolicitacaoCompras = () => {
 
           <button
             onClick={handleAbrirNova}
-            className="bg-blue-600 text-white px-6 py-3 rounded-2xl font-black shadow-lg shadow-blue-200 hover:bg-blue-700 active:scale-95 transition-all text-xs uppercase flex items-center gap-2"
+            className="bg-blue-600 text-white px-6 py-3 rounded-2xl font-black shadow-lg shadow-blue-200 hover:bg-blue-700 active:scale-95 transition-all text-xs uppercase flex items-center gap-2 cursor-pointer"
           >
             <span>+</span> Nova Solicitação
           </button>
         </div>
       </div>
 
-      {/* PAINEL DE MÉTRICAS */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6 print:hidden">
+      {/* PAINEL DE MÉTRICAS (4 CARDS) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6 print:hidden">
         <div className="bg-white p-5 rounded-3xl border border-slate-100 shadow-sm flex flex-col justify-between">
           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">Total de Pedidos</span>
           <div className="flex items-baseline justify-between">
@@ -526,6 +628,7 @@ const SolicitacaoCompras = () => {
             <span className="text-xs font-bold text-slate-400">Pedidos registrados</span>
           </div>
         </div>
+
         <div className="bg-white p-5 rounded-3xl border border-slate-100 shadow-sm flex flex-col justify-between">
           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">Pendentes de Aprovação</span>
           <div className="flex items-baseline justify-between">
@@ -533,30 +636,54 @@ const SolicitacaoCompras = () => {
             <span className="text-xs font-bold text-amber-600 bg-amber-50 px-2.5 py-1 rounded-xl">Aguardando</span>
           </div>
         </div>
+
         <div className="bg-white p-5 rounded-3xl border border-slate-100 shadow-sm flex flex-col justify-between">
           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">Investimento Estimado</span>
-          <div className="flex items-baseline justify-between">
-            <span className="text-2xl sm:text-3xl font-black text-emerald-600">R$ {totalGeralEstimado.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
-            <span className="text-xs font-bold text-emerald-600 bg-emerald-50 px-2.5 py-1 rounded-xl">{totalComprados} Concluídos</span>
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="text-2xl font-black text-slate-700">R$ {totalGeralEstimado.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+            <span className="text-[10px] font-bold text-slate-400">Geral</span>
+          </div>
+        </div>
+
+        <div className="bg-white p-5 rounded-3xl border border-slate-100 shadow-sm flex flex-col justify-between">
+          <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">Real Pago / Concluído</span>
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="text-2xl font-black text-emerald-600">R$ {totalRealPago.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+            <span className="text-xs font-bold text-emerald-600 bg-emerald-50 px-2.5 py-1 rounded-xl">{solicitacoesConcluidas.length} Concluídos</span>
           </div>
         </div>
       </div>
 
-      {/* FILTROS RÁPIDOS POR STATUS */}
-      <div className="flex flex-wrap gap-2 mb-4 items-center print:hidden">
-        {['Todos', 'Pendente', 'Aprovado', 'Comprado', 'Entregue', 'Negado'].map(st => (
-          <button
-            key={st}
-            onClick={() => { setFiltroStatus(st); setPaginaAtual(1); }}
-            className={`px-4 py-2 rounded-xl text-xs font-black transition-all ${
-              filtroStatus === st 
-                ? 'bg-slate-900 text-white shadow-md' 
-                : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-100'
-            }`}
+      {/* FILTROS RÁPIDOS POR STATUS E POR SETOR */}
+      <div className="flex flex-col lg:flex-row justify-between gap-3 mb-4 items-start lg:items-center print:hidden">
+        <div className="flex flex-wrap gap-2 items-center">
+          {['Todos', 'Pendente', 'Aprovado', 'Comprado', 'Entregue', 'Negado'].map(st => (
+            <button
+              key={st}
+              onClick={() => { setFiltroStatus(st); setPaginaAtual(1); }}
+              className={`px-4 py-2 rounded-xl text-xs font-black transition-all cursor-pointer ${
+                filtroStatus === st 
+                  ? 'bg-slate-900 text-white shadow-md' 
+                  : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-100'
+              }`}
+            >
+              {st === 'Todos' ? '📂 Todos' : st === 'Pendente' ? '🟡 Pendentes' : st === 'Aprovado' ? '🔵 Aprovados' : st === 'Comprado' ? '📦 Comprados' : st === 'Entregue' ? '🟢 Entregues' : '🔴 Negados'}
+            </button>
+          ))}
+        </div>
+
+        <div className="w-full lg:w-72">
+          <select
+            value={filtroSetor}
+            onChange={e => { setFiltroSetor(e.target.value); setPaginaAtual(1); }}
+            className="w-full p-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-700 outline-none focus:border-blue-500 shadow-2xs"
           >
-            {st === 'Todos' ? '📂 Todos' : st === 'Pendente' ? '🟡 Pendentes' : st === 'Aprovado' ? '🔵 Aprovados' : st === 'Comprado' ? '📦 Comprados' : st === 'Entregue' ? '🟢 Entregues' : '🔴 Negados'}
-          </button>
-        ))}
+            <option value="Todos">🏢 Filtrar por Setor / Prédio (Todos)</option>
+            {setoresOrdenadosHierarquia.map(s => (
+              <option key={s.id} value={s.id}>{s.labelCompleto}</option>
+            ))}
+          </select>
+        </div>
       </div>
 
       {/* TABELA DE SOLICITAÇÕES */}
@@ -579,7 +706,7 @@ const SolicitacaoCompras = () => {
                 <Fragment key={s.id}>
                   <tr className={`hover:bg-slate-50/60 transition-colors ${itemExpandidoId === s.id ? 'bg-blue-50/30' : ''}`}>
                     <td className="p-5">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="font-mono font-black text-blue-600 bg-blue-50 px-2.5 py-1 rounded-xl">#{s.id}</span>
                         {s.chamado_id && (
                           <span className="text-[10px] font-black text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-lg" title="Gerado a partir de Ordem de Serviço">
@@ -594,7 +721,9 @@ const SolicitacaoCompras = () => {
 
                     <td className="p-5">
                       <div className="font-black text-slate-700 uppercase">{s.solicitante_nome}</div>
-                      <div className="text-[10px] text-blue-600 font-bold uppercase mt-0.5">{s.setor_nome || 'Setor Geral'}</div>
+                      <div className="text-[10px] text-blue-600 font-bold uppercase mt-0.5">
+                        {obterNomeSetorSolicitacao(s)}
+                      </div>
                       {s.motivo && (
                         <p className="text-[10px] text-slate-500 line-clamp-2 mt-1 font-medium whitespace-pre-wrap break-words" title={s.motivo}>
                           📝 {renderizarMotivoComLinks(s.motivo)}
@@ -660,20 +789,45 @@ const SolicitacaoCompras = () => {
                           Real: R$ {Number(s.valor_real).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                         </div>
                       )}
-                      <button 
-                        onClick={() => {
-                          if (itemExpandidoId === s.id) {
-                            setItemExpandidoId(null);
-                          } else {
-                            setItemExpandidoId(s.id);
-                            carregarAnexosSolicitacao(s.id);
-                          }
-                        }}
-                        className="text-[10px] text-blue-600 hover:text-blue-800 font-bold mt-1.5 flex items-center gap-1 bg-blue-50 px-2 py-0.5 rounded-lg"
-                      >
-                        <span>{s.total_itens || (s.itens?.length) || 1} item(ns)</span>
-                        <span>{itemExpandidoId === s.id ? '▲ fechar' : '▼ detalhes & cotações'}</span>
-                      </button>
+                      <div className="flex items-center gap-1.5 flex-wrap mt-1.5">
+                        <button 
+                          onClick={() => {
+                            if (itemExpandidoId === s.id) {
+                              setItemExpandidoId(null);
+                            } else {
+                              setItemExpandidoId(s.id);
+                              carregarAnexosSolicitacao(s.id);
+                            }
+                          }}
+                          className="text-[10px] text-blue-600 hover:text-blue-800 font-bold flex items-center gap-1 bg-blue-50 px-2 py-0.5 rounded-lg cursor-pointer"
+                        >
+                          <span>{s.total_itens || (s.itens?.length) || 1} item(ns)</span>
+                          <span>{itemExpandidoId === s.id ? '▲' : '▼'}</span>
+                        </button>
+
+                        {Number(s.total_anexos || 0) > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setItemExpandidoId(s.id);
+                              carregarAnexosSolicitacao(s.id);
+                            }}
+                            className="text-[10px] text-purple-700 bg-purple-50 hover:bg-purple-100 border border-purple-200 font-black px-2 py-0.5 rounded-lg cursor-pointer"
+                            title="Ver cotações/documentos anexados"
+                          >
+                            📎 {s.total_anexos}
+                          </button>
+                        )}
+
+                        {Number(s.estoque_alimentado) === 1 && (
+                          <span
+                            className="text-[9px] text-emerald-700 bg-emerald-50 border border-emerald-200 font-black px-1.5 py-0.5 rounded-md uppercase"
+                            title="Itens já creditados no saldo do Almoxarifado"
+                          >
+                            📦 Estoque OK
+                          </span>
+                        )}
+                      </div>
                     </td>
 
                     <td className="p-5">
@@ -707,25 +861,27 @@ const SolicitacaoCompras = () => {
                       <div className="flex justify-center gap-1.5">
                         <button
                           onClick={() => handleAbrirEdicao(s)}
-                          className="p-2 bg-slate-100 hover:bg-blue-50 hover:text-blue-600 text-slate-700 rounded-xl font-bold text-xs transition-all"
+                          className="p-2 bg-slate-100 hover:bg-blue-50 hover:text-blue-600 text-slate-700 rounded-xl font-bold text-xs transition-all cursor-pointer"
                           title="Editar Solicitação / Ver Cotações"
                         >
                           ✏️
                         </button>
                         <button
                           onClick={() => handleImprimir(s.id)}
-                          className="p-2 bg-slate-100 hover:bg-indigo-50 hover:text-indigo-600 text-slate-700 rounded-xl font-bold text-xs transition-all"
+                          className="p-2 bg-slate-100 hover:bg-indigo-50 hover:text-indigo-600 text-slate-700 rounded-xl font-bold text-xs transition-all cursor-pointer"
                           title="Imprimir Requisição"
                         >
                           🖨️
                         </button>
-                        <button
-                          onClick={() => handleExcluir(s.id)}
-                          className="p-2 bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-xl font-bold text-xs transition-all"
-                          title="Excluir Solicitação"
-                        >
-                          🗑️
-                        </button>
+                        {podeExcluir && (
+                          <button
+                            onClick={() => handleExcluir(s.id)}
+                            className="p-2 bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-xl font-bold text-xs transition-all cursor-pointer"
+                            title="Excluir Solicitação"
+                          >
+                            🗑️
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -880,7 +1036,7 @@ const SolicitacaoCompras = () => {
               <button
                 onClick={() => setPaginaAtual(prev => Math.max(prev - 1, 1))}
                 disabled={paginaAtual === 1}
-                className="px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-40"
+                className="px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
               >
                 Anterior
               </button>
@@ -890,7 +1046,7 @@ const SolicitacaoCompras = () => {
               <button
                 onClick={() => setPaginaAtual(prev => Math.min(prev + 1, totalPaginas))}
                 disabled={paginaAtual === totalPaginas}
-                className="px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-40"
+                className="px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
               >
                 Próxima
               </button>
@@ -905,7 +1061,7 @@ const SolicitacaoCompras = () => {
           <div className="bg-white w-full max-w-3xl rounded-3xl shadow-2xl overflow-hidden animate-in zoom-in duration-150">
             <div className="bg-blue-600 p-5 text-white font-black uppercase text-xs tracking-widest flex justify-between items-center">
               <span>{editandoId ? `✏ Editar Solicitação #${editandoId}` : '🛒 Nova Solicitação de Compra'}</span>
-              <button onClick={() => setModalNova(false)} className="text-lg">✕</button>
+              <button onClick={() => setModalNova(false)} className="text-lg cursor-pointer">✕</button>
             </div>
 
             <form onSubmit={handleSalvarSolicitacao} className="p-6 space-y-4 max-h-[85vh] overflow-y-auto">
@@ -918,7 +1074,6 @@ const SolicitacaoCompras = () => {
                       const novoSetorId = e.target.value;
                       setSetorId(novoSetorId);
 
-                      // Se o equipamento selecionado não pertencer ao novo setor, reseta o valor
                       if (equipamentoId) {
                         const pertence = equipamentos.some(
                           eq => String(eq.id) === String(equipamentoId) && String(eq.setor_id || eq.id_setor || '') === String(novoSetorId)
@@ -929,7 +1084,11 @@ const SolicitacaoCompras = () => {
                     className="w-full p-2.5 border-2 rounded-xl text-xs font-bold bg-slate-50 text-slate-800 outline-none focus:border-blue-500"
                   >
                     <option value="">Selecione o Setor...</option>
-                    {setores.map(s => <option key={s.id} value={s.id}>{s.nome}</option>)}
+                    {setoresOrdenadosHierarquia.map(s => (
+                      <option key={s.id} value={s.id}>
+                        {s.labelCompleto}
+                      </option>
+                    ))}
                   </select>
                 </div>
 
@@ -980,10 +1139,10 @@ const SolicitacaoCompras = () => {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-4 bg-slate-50 border-2 rounded-2xl">
                 <div>
-                  <label className="text-[10px] font-black text-slate-400 uppercase block mb-1">Vincular Orçamento Externo (Opcional)</label>
+                  <label className="text-[10px] font-black text-slate-400 uppercase block mb-1">Vincular Orçamento Externo (Importa Itens)</label>
                   <select 
                     value={orcamentoExternoId} 
-                    onChange={e => setOrcamentoExternoId(e.target.value)} 
+                    onChange={e => handleSelecionarOrcamentoExterno(e.target.value)} 
                     className="w-full p-2.5 border-2 rounded-xl text-xs font-bold bg-white text-slate-800 outline-none focus:border-blue-500"
                   >
                     <option value="">Nenhum orçamento vinculado</option>
@@ -1034,7 +1193,9 @@ const SolicitacaoCompras = () => {
                         </span>
                         <div className="flex gap-2">
                           <a href={`${BASE_URL}${anexo.arquivo_nome}`} target="_blank" rel="noreferrer" className="text-blue-600 font-bold hover:underline">Ver ↗</a>
-                          <button type="button" onClick={() => handleExcluirAnexo(anexo.id)} className="text-rose-500 font-bold hover:underline">Excluir ✕</button>
+                          {podeExcluir && (
+                            <button type="button" onClick={() => handleExcluirAnexo(anexo.id)} className="text-rose-500 font-bold hover:underline cursor-pointer">Excluir ✕</button>
+                          )}
                         </div>
                       </div>
                     ))}
@@ -1048,7 +1209,7 @@ const SolicitacaoCompras = () => {
                     <span className="text-[10px] font-black text-slate-500 uppercase block">Itens da Solicitação</span>
                     <span className="text-[9px] text-slate-400">Selecione do Almoxarifado para auto-preencher ou digite manualmente</span>
                   </div>
-                  <button type="button" onClick={handleAdicionarItem} className="text-xs font-black text-blue-600 hover:underline">+ Adicionar Item</button>
+                  <button type="button" onClick={handleAdicionarItem} className="text-xs font-black text-blue-600 hover:underline cursor-pointer">+ Adicionar Item</button>
                 </div>
 
                 {itens.map((item, index) => (
@@ -1096,7 +1257,7 @@ const SolicitacaoCompras = () => {
                         onChange={e => handleItemChange(index, 'valor_estimado', e.target.value)}
                       />
                       {itens.length > 1 && (
-                        <button type="button" onClick={() => handleRemoverItem(index)} className="p-2 text-rose-500 hover:bg-rose-50 rounded-lg font-black transition-all">✕</button>
+                        <button type="button" onClick={() => handleRemoverItem(index)} className="p-2 text-rose-500 hover:bg-rose-50 rounded-lg font-black transition-all cursor-pointer">✕</button>
                       )}
                     </div>
                   </div>
@@ -1111,8 +1272,8 @@ const SolicitacaoCompras = () => {
               </div>
 
               <div className="flex gap-3 pt-2">
-                <button type="button" onClick={() => setModalNova(false)} className="flex-1 bg-slate-100 py-3 rounded-2xl font-black text-xs uppercase text-slate-600 hover:bg-slate-200 transition-all">Cancelar</button>
-                <button type="submit" className="flex-[2] bg-blue-600 text-white py-3 rounded-2xl font-black text-xs uppercase shadow-lg shadow-blue-200 hover:bg-blue-700 active:scale-95 transition-all">
+                <button type="button" onClick={() => setModalNova(false)} className="flex-1 bg-slate-100 py-3 rounded-2xl font-black text-xs uppercase text-slate-600 hover:bg-slate-200 transition-all cursor-pointer">Cancelar</button>
+                <button type="submit" className="flex-[2] bg-blue-600 text-white py-3 rounded-2xl font-black text-xs uppercase shadow-lg shadow-blue-200 hover:bg-blue-700 active:scale-95 transition-all cursor-pointer">
                   {editandoId ? 'Atualizar Solicitação' : 'Gerar Solicitação'}
                 </button>
               </div>
@@ -1127,7 +1288,7 @@ const SolicitacaoCompras = () => {
           <div className="bg-white w-full max-w-md rounded-3xl shadow-2xl overflow-hidden animate-in zoom-in duration-150">
             <div className="bg-emerald-600 p-5 text-white font-black uppercase text-xs tracking-widest flex justify-between items-center">
               <span>📦 Fechamento & Baixa de Pedido (#{dadosBaixa.id})</span>
-              <button onClick={() => setModalBaixaAberta(false)} className="text-lg">✕</button>
+              <button onClick={() => setModalBaixaAberta(false)} className="text-lg cursor-pointer">✕</button>
             </div>
 
             <div className="p-6 space-y-4">
@@ -1158,24 +1319,30 @@ const SolicitacaoCompras = () => {
                 />
               </div>
 
-              <div className="bg-emerald-50 p-3.5 rounded-2xl border border-emerald-200 flex items-center gap-3">
-                <input
-                  type="checkbox"
-                  id="checkEstoque"
-                  className="w-4 h-4 rounded text-emerald-600 focus:ring-emerald-500"
-                  checked={dadosBaixa.alimentar_estoque}
-                  onChange={e => setDadosBaixa({ ...dadosBaixa, alimentar_estoque: e.target.checked })}
-                />
-                <label htmlFor="checkEstoque" className="text-xs font-bold text-emerald-900 cursor-pointer">
-                  Creditar peças vinculadas no Almoxarifado automaticamente
-                </label>
-              </div>
+              {dadosBaixa.estoque_ja_alimentado ? (
+                <div className="bg-amber-50 p-3.5 rounded-2xl border border-amber-200 text-xs font-bold text-amber-900">
+                  🔒 Os itens deste pedido já foram creditados no Almoxarifado anteriormente (proteção ativa contra duplicidade de saldo).
+                </div>
+              ) : (
+                <div className="bg-emerald-50 p-3.5 rounded-2xl border border-emerald-200 flex items-center gap-3">
+                  <input
+                    type="checkbox"
+                    id="checkEstoque"
+                    className="w-4 h-4 rounded text-emerald-600 focus:ring-emerald-500"
+                    checked={dadosBaixa.alimentar_estoque}
+                    onChange={e => setDadosBaixa({ ...dadosBaixa, alimentar_estoque: e.target.checked })}
+                  />
+                  <label htmlFor="checkEstoque" className="text-xs font-bold text-emerald-900 cursor-pointer">
+                    Creditar peças vinculadas no Almoxarifado automaticamente
+                  </label>
+                </div>
+              )}
 
               <div className="flex gap-3 pt-2">
                 <button
                   type="button"
                   onClick={() => setModalBaixaAberta(false)}
-                  className="flex-1 bg-slate-100 py-3 rounded-2xl font-black text-xs uppercase text-slate-600 hover:bg-slate-200 transition-all"
+                  className="flex-1 bg-slate-100 py-3 rounded-2xl font-black text-xs uppercase text-slate-600 hover:bg-slate-200 transition-all cursor-pointer"
                 >
                   Cancelar
                 </button>
@@ -1186,7 +1353,7 @@ const SolicitacaoCompras = () => {
                     valor_real: dadosBaixa.valor_real || null,
                     alimentar_estoque: dadosBaixa.alimentar_estoque
                   })}
-                  className="flex-[2] bg-emerald-600 text-white py-3 rounded-2xl font-black text-xs uppercase tracking-wider shadow-lg shadow-emerald-100 hover:bg-emerald-700 active:scale-95 transition-all"
+                  className="flex-[2] bg-emerald-600 text-white py-3 rounded-2xl font-black text-xs uppercase tracking-wider shadow-lg shadow-emerald-100 hover:bg-emerald-700 active:scale-95 transition-all cursor-pointer"
                 >
                   Salvar & Concluir
                 </button>
@@ -1234,7 +1401,7 @@ const SolicitacaoCompras = () => {
           <div className="border border-slate-300 rounded-xl overflow-hidden mb-4 shadow-xs">
             <div className="bg-slate-100 px-3 py-1.5 border-b border-slate-300">
               <h2 className="text-[10px] font-black uppercase text-slate-700 tracking-wider">
-                1. Identificação do Pedido e Destinação
+1. Identificação do Pedido e Destinação
               </h2>
             </div>
             
@@ -1246,7 +1413,7 @@ const SolicitacaoCompras = () => {
 
               <div>
                 <span className="text-[10px] uppercase font-bold text-slate-400 block">Setor Alvo / Destino:</span>
-                <strong className="text-slate-900">{solicitacaoImpressao.setor_nome || 'Geral'}</strong>
+                <strong className="text-slate-900">{obterNomeSetorSolicitacao(solicitacaoImpressao)}</strong>
               </div>
 
               <div>
@@ -1293,7 +1460,7 @@ const SolicitacaoCompras = () => {
           <div className="border border-slate-300 rounded-xl overflow-hidden mb-5 shadow-xs">
             <div className="bg-slate-100 px-3 py-1.5 border-b border-slate-300">
               <h2 className="text-[10px] font-black uppercase text-slate-700 tracking-wider">
-                2. Justificativa da Aplicação / Motivo Operacional
+2. Justificativa da Aplicação / Motivo Operacional
               </h2>
             </div>
             <div className="p-3 text-[11px] text-slate-700 font-medium leading-relaxed bg-white whitespace-pre-wrap break-words">
@@ -1305,7 +1472,7 @@ const SolicitacaoCompras = () => {
           <div className="border border-slate-300 rounded-xl overflow-hidden mb-5 shadow-xs">
             <div className="bg-slate-100 px-3 py-1.5 border-b border-slate-300 flex justify-between items-center">
               <h2 className="text-[10px] font-black uppercase text-slate-700 tracking-wider">
-                3. Especificação dos Materiais / Itens Solicitados
+3. Especificação dos Materiais / Itens Solicitados
               </h2>
               <span className="text-[9px] font-bold text-slate-500 uppercase">
                 {solicitacaoImpressao.itens?.length || 0} item(ns)
@@ -1355,7 +1522,7 @@ const SolicitacaoCompras = () => {
             <div className="mb-5 border border-slate-300 rounded-xl overflow-hidden">
               <div className="bg-slate-100 px-3 py-1.5 border-b border-slate-300">
                 <h3 className="text-[10px] font-black uppercase text-slate-700 tracking-wider">
-                  4. Comprovantes / Cotações Anexadas
+4. Comprovantes / Cotações Anexadas
                 </h3>
               </div>
               <div className="p-3 flex flex-wrap gap-3 items-start bg-white">
@@ -1380,7 +1547,7 @@ const SolicitacaoCompras = () => {
 
           {/* DECLARAÇÃO E ASSINATURAS */}
           <div className="border border-slate-300 rounded-xl p-3 mb-8 bg-slate-50/50 text-[10px] text-slate-600 italic">
-            * Declaro para os devidos fins que os materiais e quantidades discriminados acima foram verificados junto à necessidade operacional do setor e ao estoque atual do Almoxarifado Central.
+- Declaro para os devidos fins que os materiais e quantidades discriminados acima foram verificados junto à necessidade operacional do setor e ao estoque atual do Almoxarifado Central.
           </div>
 
           <div className="grid grid-cols-2 gap-12 text-center pt-6 max-w-2xl mx-auto">
