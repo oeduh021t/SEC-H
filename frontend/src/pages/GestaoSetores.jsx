@@ -12,11 +12,20 @@ export function GestaoSetores() {
   const [nome, setNome] = useState("");
   const [setorPaiId, setSetorPaiId] = useState("");
 
+  // Modal de Placa QR Code Individual
+  const [setorQrModal, setSetorQrModal] = useState(null);
+  const [linkCopiado, setLinkCopiado] = useState(false);
+
+  // Seleção Múltipla para Impressão em Lote (4 por folha A4)
+  const [selecionadosQr, setSelecionadosQr] = useState([]);
+  const [imprimindoLote, setImprimindoLote] = useState(false);
+
   // Paginação
   const [paginaAtual, setPaginaAtual] = useState(1);
   const itensPorPagina = 12;
 
   const API_URL = "/api";
+  const URL_PUBLICA_QR = (import.meta.env.VITE_PUBLIC_URL || "https://sech.akaedns.com.br").replace(/\/$/, "");
 
   const obterNivelUsuario = () => {
     const savedUser = localStorage.getItem('user');
@@ -42,6 +51,12 @@ export function GestaoSetores() {
 
   useEffect(() => {
     carregarSetores();
+  }, []);
+
+  useEffect(() => {
+    const handleAfterPrint = () => setImprimindoLote(false);
+    window.addEventListener("afterprint", handleAfterPrint);
+    return () => window.removeEventListener("afterprint", handleAfterPrint);
   }, []);
 
   const handleSubmitSetor = async (e) => {
@@ -83,9 +98,8 @@ export function GestaoSetores() {
 
   const handleIniciarEdicao = async (setor) => {
     setEditandoId(setor.id);
-    setNome(setor.nome_original || setor.nome.split(" > ").pop()); // Pega o nome direto
+    setNome(setor.nome_original || setor.nome.split(" > ").pop());
     
-    // Busca dados puros do backend para garantir o ID correto do setor pai
     try {
       const res = await fetch(`${API_URL}/setores/${setor.id}`, {
         headers: { "x-usuario-nivel": obterNivelUsuario() }
@@ -118,6 +132,7 @@ export function GestaoSetores() {
 
       if (res.ok) {
         alert("Setor excluído com sucesso! 🗑️");
+        setSelecionadosQr(prev => prev.filter(item => Number(item) !== Number(id)));
         carregarSetores();
       } else {
         alert(data.error || "Erro ao excluir setor.");
@@ -128,7 +143,6 @@ export function GestaoSetores() {
     }
   };
 
-  // 📊 EXPORTAR ESTRUTURA PARA EXCEL
   const handleExportarExcel = async () => {
     setExportando(true);
     try {
@@ -154,6 +168,38 @@ export function GestaoSetores() {
     }
   };
 
+  const gerarUrlChamadoSetor = (setorId) => {
+    return `${URL_PUBLICA_QR}/abrir-chamado-setor/${setorId}`;
+  };
+
+  const gerarImagemQrUrl = (setorId) => {
+    const destino = encodeURIComponent(gerarUrlChamadoSetor(setorId));
+    return `https://api.qrserver.com/v1/create-qr-code/?size=300x300&margin=8&data=${destino}`;
+  };
+
+  const handleCopiarLinkQr = (setorId) => {
+    const link = gerarUrlChamadoSetor(setorId);
+    navigator.clipboard.writeText(link).then(() => {
+      setLinkCopiado(true);
+      setTimeout(() => setLinkCopiado(false), 2000);
+    });
+  };
+
+  const toggleSelecionadoQr = (id) => {
+    setSelecionadosQr(prev =>
+      prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]
+    );
+  };
+
+  const handleImprimirLote4PorFolha = () => {
+    if (selecionadosQr.length === 0) return;
+    setSetorQrModal(null);
+    setImprimindoLote(true);
+    setTimeout(() => {
+      window.print();
+    }, 450);
+  };
+
   const setoresFiltrados = setores.filter((s) =>
     s.nome.toLowerCase().includes(busca.toLowerCase())
   );
@@ -166,6 +212,22 @@ export function GestaoSetores() {
   const indexInicio = (paginaAtual - 1) * itensPorPagina;
   const setoresPaginados = setoresFiltrados.slice(indexInicio, indexInicio + itensPorPagina);
 
+  const todosDaPaginaMarcados =
+    setoresPaginados.length > 0 &&
+    setoresPaginados.every(s => selecionadosQr.includes(s.id));
+
+  const toggleTodosPagina = () => {
+    if (todosDaPaginaMarcados) {
+      const idsPagina = new Set(setoresPaginados.map(s => s.id));
+      setSelecionadosQr(prev => prev.filter(id => !idsPagina.has(id)));
+    } else {
+      const uniao = new Set([...selecionadosQr, ...setoresPaginados.map(s => s.id)]);
+      setSelecionadosQr(Array.from(uniao));
+    }
+  };
+
+  const setoresParaImpressaoLote = setores.filter(s => selecionadosQr.includes(s.id));
+
   if (loading) return (
     <div className="p-12 text-center text-slate-400 font-bold uppercase text-xs tracking-widest animate-pulse">
       Mapeando infraestrutura predial e salas...
@@ -174,19 +236,73 @@ export function GestaoSetores() {
 
   return (
     <div className="p-6 bg-slate-50 min-h-screen font-sans text-slate-800">
+
+      {/* ESTILOS DE IMPRESSÃO (PLACA INDIVIDUAL OU LOTE 4 POR FOLHA A4) */}
+      <style>{`
+        @media print {
+          body * { visibility: hidden !important; }
+          ${imprimindoLote
+            ? `
+              #lote-qr-impressao, #lote-qr-impressao * { visibility: visible !important; }
+              #lote-qr-impressao {
+                position: absolute !important;
+                left: 0 !important;
+                top: 0 !important;
+                width: 100% !important;
+                background: white !important;
+                display: grid !important;
+                grid-template-columns: repeat(2, 1fr) !important;
+                gap: 8mm !important;
+                padding: 4mm !important;
+                -webkit-print-color-adjust: exact !important;
+                print-color-adjust: exact !important;
+              }
+              .placa-qr-item {
+                break-inside: avoid !important;
+                page-break-inside: avoid !important;
+                height: 126mm !important;
+                display: flex !important;
+                flex-direction: column !important;
+                justify-content: space-between !important;
+              }
+            `
+            : `
+              #placa-qr-impressao, #placa-qr-impressao * { visibility: visible !important; }
+              #placa-qr-impressao {
+                position: fixed !important;
+                inset: 0 !important;
+                margin: auto !important;
+                width: 130mm !important;
+                height: fit-content !important;
+                background: white !important;
+                border: 3px solid #0f172a !important;
+                border-radius: 20px !important;
+                padding: 24px !important;
+                box-shadow: none !important;
+                -webkit-print-color-adjust: exact !important;
+                print-color-adjust: exact !important;
+              }
+            `
+          }
+          @page {
+            size: A4 portrait;
+            margin: 10mm;
+          }
+        }
+      `}</style>
       
       {/* CABEÇALHO */}
-      <div className="mb-6 bg-white p-6 rounded-3xl shadow-sm border border-slate-100 flex flex-col sm:flex-row justify-between sm:items-center gap-4">
+      <div className="mb-6 bg-white p-6 rounded-3xl shadow-sm border border-slate-100 flex flex-col lg:flex-row justify-between lg:items-center gap-4 print:hidden">
         <div>
           <h1 className="text-xl font-black text-slate-800 flex items-center gap-2">
             <span className="bg-blue-500 p-2 rounded-xl text-white text-xs">🏢</span> GESTÃO E CADASTRO DE SETORES
           </h1>
           <p className="text-xs font-bold text-slate-400 mt-1 uppercase tracking-wider">
-            Mapeamento de Organograma, Prédios, Andares e Quartos
+            Mapeamento de Organograma, Prédios, Andares e Placas QR Code
           </p>
         </div>
         
-        <div className="flex gap-2 w-full sm:w-auto">
+        <div className="flex flex-wrap gap-2 w-full lg:w-auto">
           <input
             type="text"
             placeholder="🔍 Buscar setor ou subsetor..."
@@ -195,10 +311,21 @@ export function GestaoSetores() {
             onChange={(e) => { setBusca(e.target.value); setPaginaAtual(1); }}
           />
 
+          {selecionadosQr.length > 0 && (
+            <button
+              type="button"
+              onClick={handleImprimirLote4PorFolha}
+              className="bg-slate-900 hover:bg-slate-800 text-white px-4 py-2.5 rounded-xl font-black text-xs uppercase tracking-wider transition-all shadow-md active:scale-95 flex items-center gap-1.5 shrink-0 cursor-pointer"
+              title="Imprimir placas selecionadas em grade 2x2 (4 por folha A4)"
+            >
+              <span>🖨️</span> Imprimir QRs ({selecionadosQr.length}) • 4/folha
+            </button>
+          )}
+
           <button
             onClick={handleExportarExcel}
             disabled={exportando}
-            className="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2.5 rounded-xl font-black text-xs uppercase tracking-wider transition-all shadow-md active:scale-95 flex items-center gap-1.5 disabled:opacity-50 shrink-0"
+            className="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2.5 rounded-xl font-black text-xs uppercase tracking-wider transition-all shadow-md active:scale-95 flex items-center gap-1.5 disabled:opacity-50 shrink-0 cursor-pointer"
             title="Exportar organograma em planilha"
           >
             <span>📊</span> {exportando ? "..." : "Excel"}
@@ -206,8 +333,33 @@ export function GestaoSetores() {
         </div>
       </div>
 
+      {/* BARRA DE SELEÇÃO RÁPIDA PARA LOTE DE QR */}
+      {selecionadosQr.length > 0 && (
+        <div className="mb-5 bg-slate-900 text-white px-5 py-3 rounded-2xl flex flex-wrap items-center justify-between gap-3 shadow-md print:hidden">
+          <div className="text-xs font-bold">
+            📱 <strong>{selecionadosQr.length}</strong> {selecionadosQr.length === 1 ? 'setor selecionado' : 'setores selecionados'} para impressão ({Math.ceil(selecionadosQr.length / 4)} {Math.ceil(selecionadosQr.length / 4) === 1 ? 'folha A4' : 'folhas A4'} • 4 placas por página)
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSelecionadosQr(setoresFiltrados.map(s => s.id))}
+              className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 rounded-xl text-[10px] font-black uppercase cursor-pointer"
+            >
+              Marcar Todos ({setoresFiltrados.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelecionadosQr([])}
+              className="px-3 py-1.5 bg-rose-600/80 hover:bg-rose-600 rounded-xl text-[10px] font-black uppercase cursor-pointer"
+            >
+              Limpar Seleção
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* CARDS DE RESUMO (KPIS) */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6 print:hidden">
         <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-100">
           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Total de Locais</span>
           <p className="text-xl font-black text-slate-800 mt-1">{totalSetores} Áreas Mapeadas</p>
@@ -222,7 +374,7 @@ export function GestaoSetores() {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 print:hidden">
         
         {/* FORMULÁRIO DE CADASTRO / EDIÇÃO */}
         <div className="lg:col-span-4">
@@ -235,7 +387,7 @@ export function GestaoSetores() {
                 <button
                   type="button"
                   onClick={handleCancelarEdicao}
-                  className="text-[10px] font-bold text-red-500 hover:underline uppercase"
+                  className="text-[10px] font-bold text-red-500 hover:underline uppercase cursor-pointer"
                 >
                   Cancelar
                 </button>
@@ -263,7 +415,6 @@ export function GestaoSetores() {
               >
                 <option value="">⭐ Nenhum (Setor Principal / Prédio Raiz)</option>
                 {setores.map((s) => (
-                  // Evita que o setor selecione a si mesmo como pai na edição
                   Number(s.id) !== Number(editandoId) && (
                     <option key={s.id} value={s.id}>
                       {s.nome}
@@ -278,7 +429,7 @@ export function GestaoSetores() {
 
             <button 
               type="submit" 
-              className={`w-full py-3.5 font-black text-xs uppercase tracking-widest rounded-xl shadow-md transition-all active:scale-[0.98] ${
+              className={`w-full py-3.5 font-black text-xs uppercase tracking-widest rounded-xl shadow-md transition-all active:scale-[0.98] cursor-pointer ${
                 editandoId ? 'bg-amber-600 hover:bg-amber-700 text-white shadow-amber-100' : 'bg-blue-600 hover:bg-blue-700 text-white shadow-blue-100'
               }`}
             >
@@ -302,6 +453,15 @@ export function GestaoSetores() {
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-100 text-[10px] font-black text-slate-400 uppercase tracking-wider bg-slate-50/50">
+                  <th className="p-3 w-9 text-center">
+                    <input
+                      type="checkbox"
+                      checked={todosDaPaginaMarcados}
+                      onChange={toggleTodosPagina}
+                      className="w-4 h-4 rounded text-slate-900 cursor-pointer"
+                      title="Selecionar todos desta página para imprimir QR"
+                    />
+                  </th>
                   <th className="p-3">ID</th>
                   <th className="p-3">Hierarquia & Localização</th>
                   <th className="p-3 text-center">Tipo</th>
@@ -312,9 +472,19 @@ export function GestaoSetores() {
                 {setoresPaginados.map((setor) => {
                   const partes = setor.nome.split(" > ");
                   const isPrincipal = partes.length === 1;
+                  const marcado = selecionadosQr.includes(setor.id);
 
                   return (
-                    <tr key={setor.id} className="hover:bg-slate-50/60 transition-colors">
+                    <tr key={setor.id} className={`transition-colors ${marcado ? 'bg-blue-50/50' : 'hover:bg-slate-50/60'}`}>
+                      <td className="p-3 text-center">
+                        <input
+                          type="checkbox"
+                          checked={marcado}
+                          onChange={() => toggleSelecionadoQr(setor.id)}
+                          className="w-4 h-4 rounded text-slate-900 cursor-pointer"
+                        />
+                      </td>
+
                       <td className="p-3 font-mono text-slate-400 font-bold">#{setor.id}</td>
                       
                       <td className="p-3 pr-2">
@@ -339,6 +509,14 @@ export function GestaoSetores() {
                       </td>
 
                       <td className="p-3 text-right space-x-1.5 whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => { setLinkCopiado(false); setSetorQrModal(setor); }}
+                          className="inline-flex items-center gap-1 bg-slate-900 hover:bg-slate-700 text-white px-2.5 py-1.5 rounded-xl font-black text-[10px] uppercase tracking-wider transition-all active:scale-95 shadow-xs cursor-pointer"
+                          title="Gerar Placa QR Code Individual"
+                        >
+                          📱 QR
+                        </button>
                         <Link
                           to={`/setores/${setor.id}/prontuario`}
                           className="inline-flex items-center gap-1 bg-blue-50 hover:bg-blue-600 hover:text-white text-blue-600 px-2.5 py-1.5 rounded-xl font-black text-[10px] uppercase tracking-wider transition-all border border-blue-100 active:scale-95 shadow-xs"
@@ -348,14 +526,14 @@ export function GestaoSetores() {
                         </Link>
                         <button
                           onClick={() => handleIniciarEdicao(setor)}
-                          className="inline-flex items-center gap-1 bg-amber-50 hover:bg-amber-600 hover:text-white text-amber-600 px-2.5 py-1.5 rounded-xl font-black text-[10px] uppercase tracking-wider transition-all border border-amber-100 active:scale-95 shadow-xs"
+                          className="inline-flex items-center gap-1 bg-amber-50 hover:bg-amber-600 hover:text-white text-amber-600 px-2.5 py-1.5 rounded-xl font-black text-[10px] uppercase tracking-wider transition-all border border-amber-100 active:scale-95 shadow-xs cursor-pointer"
                           title="Editar Nome / Pai"
                         >
                           ✏️
                         </button>
                         <button
                           onClick={() => handleExcluirSetor(setor.id, setor.nome)}
-                          className="inline-flex items-center gap-1 bg-red-50 hover:bg-red-600 hover:text-white text-red-600 px-2.5 py-1.5 rounded-xl font-black text-[10px] uppercase tracking-wider transition-all border border-red-100 active:scale-95 shadow-xs"
+                          className="inline-flex items-center gap-1 bg-red-50 hover:bg-red-600 hover:text-white text-red-600 px-2.5 py-1.5 rounded-xl font-black text-[10px] uppercase tracking-wider transition-all border border-red-100 active:scale-95 shadow-xs cursor-pointer"
                           title="Excluir Setor"
                         >
                           🗑️
@@ -367,7 +545,7 @@ export function GestaoSetores() {
 
                 {setoresFiltrados.length === 0 && (
                   <tr>
-                    <td colSpan="4" className="text-center py-10 text-xs font-bold text-slate-400 italic">
+                    <td colSpan="5" className="text-center py-10 text-xs font-bold text-slate-400 italic">
                       Nenhum setor ou subsetor localizado.
                     </td>
                   </tr>
@@ -387,14 +565,14 @@ export function GestaoSetores() {
                 <button
                   onClick={() => setPaginaAtual(prev => Math.max(prev - 1, 1))}
                   disabled={paginaAtual === 1}
-                  className="px-2.5 py-1 bg-white border border-slate-200 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-40"
+                  className="px-2.5 py-1 bg-white border border-slate-200 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
                 >
                   Anterior
                 </button>
                 <button
                   onClick={() => setPaginaAtual(prev => Math.min(prev + 1, totalPaginas))}
                   disabled={paginaAtual === totalPaginas}
-                  className="px-2.5 py-1 bg-white border border-slate-200 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-40"
+                  className="px-2.5 py-1 bg-white border border-slate-200 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
                 >
                   Próxima
                 </button>
@@ -403,6 +581,144 @@ export function GestaoSetores() {
           )}
         </div>
       </div>
+
+      {/* GRADE DE IMPRESSÃO EM LOTE (4 PLACAS QR POR FOLHA A4) */}
+      {imprimindoLote && setoresParaImpressaoLote.length > 0 && (
+        <div id="lote-qr-impressao" className="hidden print:grid">
+          {setoresParaImpressaoLote.map((setor) => (
+            <div
+              key={setor.id}
+              className="placa-qr-item border-2 border-dashed border-slate-400 p-2 rounded-2xl bg-white"
+            >
+              <div className="border-2 border-slate-900 rounded-2xl p-4 text-center bg-white h-full flex flex-col justify-between">
+                <div className="border-b-2 border-slate-900 pb-2">
+                  <span className="bg-slate-900 text-white text-[8px] font-black px-2.5 py-0.5 rounded-full uppercase tracking-widest">
+                    SEC-H • Engenharia Clínica & Manutenção
+                  </span>
+                  <h2 className="text-[11px] font-black text-slate-900 uppercase mt-1.5 leading-tight">
+                    CLÍNICA MATERNO-INFANTIL DOMINGOS LOURENÇO
+                  </h2>
+                </div>
+
+                <div className="bg-amber-50 border border-amber-300 rounded-xl p-2 my-1.5">
+                  <span className="text-[8px] font-black uppercase tracking-widest text-amber-800 block">
+                    📍 Local / Setor
+                  </span>
+                  <p className="text-xs font-black text-slate-900 uppercase mt-0.5 leading-tight line-clamp-2">
+                    {setor.nome}
+                  </p>
+                </div>
+
+                <div className="flex justify-center">
+                  <img
+                    src={gerarImagemQrUrl(setor.id)}
+                    alt={`QR Code ${setor.nome}`}
+                    className="w-36 h-36 border-2 border-slate-900 rounded-xl p-1.5 bg-white"
+                  />
+                </div>
+
+                <div className="pt-1">
+                  <p className="text-[10px] font-black text-slate-900 uppercase leading-tight">
+                    Aponte a câmera para abrir um chamado
+                  </p>
+                  <p className="text-[8px] font-bold text-slate-500 mt-0.5">
+                    Não precisa de senha • Atendimento rápido
+                  </p>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* MODAL DA PLACA QR CODE INDIVIDUAL */}
+      {setorQrModal && (
+        <div className="fixed inset-0 bg-slate-900/70 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+          <div className="bg-white w-full max-w-md rounded-3xl shadow-2xl overflow-hidden animate-in zoom-in duration-150">
+            <div className="bg-slate-900 p-4 text-white font-black uppercase text-xs tracking-widest flex justify-between items-center print:hidden">
+              <span>📱 Placa QR Code • Abertura de Chamados</span>
+              <button
+                type="button"
+                onClick={() => setSetorQrModal(null)}
+                className="text-slate-400 hover:text-white text-lg cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-6 space-y-5">
+              <div
+                id="placa-qr-impressao"
+                className="border-2 border-slate-900 rounded-3xl p-6 text-center bg-white space-y-4 shadow-xs"
+              >
+                <div className="border-b-2 border-slate-900 pb-3">
+                  <span className="bg-slate-900 text-white text-[10px] font-black px-3 py-1 rounded-full uppercase tracking-widest">
+                    SEC-H • Engenharia Clínica & Manutenção
+                  </span>
+                  <h2 className="text-base font-black text-slate-900 uppercase mt-2 leading-tight">
+                    CLÍNICA MATERNO-INFANTIL DOMINGOS LOURENÇO
+                  </h2>
+                </div>
+
+                <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3">
+                  <span className="text-[9px] font-black uppercase tracking-widest text-amber-800 block">
+                    📍 Local / Setor
+                  </span>
+                  <p className="text-sm font-black text-slate-900 uppercase mt-0.5 leading-snug">
+                    {setorQrModal.nome}
+                  </p>
+                </div>
+
+                <div className="flex justify-center py-1">
+                  <img
+                    src={gerarImagemQrUrl(setorQrModal.id)}
+                    alt={`QR Code ${setorQrModal.nome}`}
+                    className="w-52 h-52 border-4 border-slate-900 rounded-2xl p-2 bg-white"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <p className="text-xs font-black text-slate-900 uppercase">
+                    Aponte a câmera do celular para abrir um chamado
+                  </p>
+                  <p className="text-[10px] font-bold text-slate-500">
+                    Não precisa de senha • Atendimento rápido no setor
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-2 print:hidden">
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleCopiarLinkQr(setorQrModal.id)}
+                    className="flex-1 py-2.5 px-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-black text-xs uppercase transition-all cursor-pointer"
+                  >
+                    {linkCopiado ? "✅ Link Copiado!" : "🔗 Copiar Link"}
+                  </button>
+
+                  <a
+                    href={gerarUrlChamadoSetor(setorQrModal.id)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex-1 py-2.5 px-3 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-xl font-black text-xs uppercase text-center transition-all"
+                  >
+                    👁️ Testar Tela ↗
+                  </a>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => { setImprimindoLote(false); window.print(); }}
+                  className="w-full py-3.5 bg-slate-900 hover:bg-slate-800 text-white rounded-2xl font-black text-xs uppercase tracking-wider shadow-lg active:scale-95 transition-all cursor-pointer"
+                >
+                  🖨️ Imprimir Placa Individual
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

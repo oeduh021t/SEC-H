@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
+import { BrowserRouter as Router, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import Sidebar from './components/Sidebar';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ProtectedRoute } from './components/ProtectedRoute';
@@ -10,6 +10,8 @@ import Equipamentos from './pages/Equipamentos';
 import { TiposEquipamentos } from './pages/TiposEquipamentos';
 import Chamados from './pages/Chamados';
 import PainelChamados from './pages/PainelChamados';
+import ModoCelularChamados from './pages/ModoCelularChamados';
+import ChamadoRapidoSetor from './pages/ChamadoRapidoSetor';
 import Prontuario from './pages/Prontuario';
 import NovoEquipamento from './pages/NovoEquipamento';
 import Preventivas from './pages/Preventivas';
@@ -46,6 +48,7 @@ import TimelineOperacional from './pages/TimelineOperacional';
 
 function AppRoutes() {
   const { user, permissions } = useAuth();
+  const location = useLocation();
   const [sidebarAberta, setSidebarAberta] = useState(true);
 
   // INTERCEPTOR GLOBAL DE FETCH
@@ -75,6 +78,15 @@ function AppRoutes() {
     window.location.href = '/';
   };
 
+  // 📱 ROTA PÚBLICA VIA QR CODE DE SETOR (LIBERADA COM OU SEM LOGIN)
+  if (location.pathname.startsWith('/abrir-chamado-setor/')) {
+    return (
+      <Routes>
+        <Route path="/abrir-chamado-setor/:setorId" element={<ChamadoRapidoSetor />} />
+      </Routes>
+    );
+  }
+
   if (!user) {
     return <Login onLogin={() => window.location.reload()} />;
   }
@@ -89,6 +101,16 @@ function AppRoutes() {
         element={
           <ProtectedRoute allowedRoles={['admin', 'coordenador', 'tecnico']}>
             <PainelChamados />
+          </ProtectedRoute>
+        } 
+      />
+
+      {/* 📱 MODO CELULAR (ATENDIMENTO ÁGIL EM CAMPO / TELA CHEIA) */}
+      <Route 
+        path="/chamados/celular" 
+        element={
+          <ProtectedRoute allowedRoles={['admin', 'coordenador', 'tecnico']}>
+            <ModoCelularChamados />
           </ProtectedRoute>
         } 
       />

@@ -7853,5 +7853,85 @@ setInterval(() => {
     }
 }, 60 * 1000);
 
+// =========================================================================
+// 📱 PORTAL RÁPIDO VIA QR CODE DE SETOR (ABERTURA SEM LOGIN)
+// =========================================================================
+
+// 1. Consulta apenas o nome hierárquico do setor para exibir na tela do QR Code
+app.get('/api/publico/setores/:id', (req, res) => {
+    const { id } = req.params;
+    const query = `
+        WITH RECURSIVE ArvoreSetores AS (
+            SELECT id, setor_pai_id, nome, CAST(nome AS CHAR(1000)) as caminho
+            FROM setores
+            WHERE setor_pai_id IS NULL OR setor_pai_id = 0
+            UNION ALL
+            SELECT filho.id, filho.setor_pai_id, filho.nome, CONCAT(pai.caminho, ' > ', filho.nome)
+            FROM setores filho
+            INNER JOIN ArvoreSetores pai ON filho.setor_pai_id = pai.id
+        )
+        SELECT id, nome, caminho AS setor_completo
+        FROM ArvoreSetores
+        WHERE id = ?
+        LIMIT 1
+    `;
+    db.query(query, [Number(id)], (err, rows) => {
+        if (err) return res.status(500).json({ error: err.message });
+        if (!rows || rows.length === 0) return res.status(404).json({ error: "Setor não encontrado." });
+        res.json(rows[0]);
+    });
+});
+
+// 2. Abertura simplificada de chamado via QR Code (sem exigir login)
+app.post('/api/publico/chamados', upload.single('foto'), (req, res) => {
+    const { setor_id, descricao_problema, solicitante_identificacao } = req.body;
+
+    if (!setor_id || !descricao_problema || !descricao_problema.trim()) {
+        return res.status(400).json({ error: "Setor e descrição do problema são obrigatórios." });
+    }
+
+    const v_setor_id = Number(setor_id);
+    const descLimpa = descricao_problema.trim();
+    // Gera um assunto resumido automático com os primeiros 70 caracteres para a listagem
+    const tituloAuto = descLimpa.length > 70 ? `${descLimpa.slice(0, 67)}...` : descLimpa;
+    const identificacao = solicitante_identificacao && solicitante_identificacao.trim()
+        ? `👤 [ABERTO VIA QR CODE POR: ${solicitante_identificacao.trim()}]\n\n`
+        : `📱 [ABERTO VIA QR CODE DO SETOR]\n\n`;
+
+    const relatoFinal = `${identificacao}${descLimpa}`;
+    const foto_abertura = req.file ? `/uploads/${req.file.filename}` : null;
+
+    const query = `
+        INSERT INTO chamados 
+        (setor_id, equipamento_id, usuario_abertura_id, titulo, descricao_problema, prioridade, impacto_assistencial, categoria, tipo_manutencao, foto_abertura, status, data_abertura) 
+        VALUES (?, NULL, NULL, ?, ?, 'Média', 'Sem Impacto Direto', 'Manutenção', 'Corretiva', ?, 'Aberto', NOW())
+    `;
+
+    db.query(query, [v_setor_id, tituloAuto, relatoFinal, foto_abertura], (err, result) => {
+        if (err) {
+            console.error("❌ Erro ao abrir chamado via QR Code:", err.message);
+            return res.status(500).json({ error: err.message });
+        }
+
+        const novaOsId = result.insertId;
+
+        db.query("SELECT nome FROM setores WHERE id = ?", [v_setor_id], (errSet, resSet) => {
+            const nomeSetor = resSet?.[0]?.nome || `Setor #${v_setor_id}`;
+            const quemAbriu = solicitante_identificacao?.trim() ? `\n👤 <b>Solicitante:</b> ${solicitante_identificacao.trim()}` : '';
+            const textoTelegram =
+                `📱 <b>CHAMADO VIA QR CODE</b>\n\n` +
+                `🎫 <b>OS:</b> #${novaOsId}\n` +
+                `📍 <b>Setor:</b> ${nomeSetor}${quemAbriu}\n` +
+                `📝 <b>Relato:</b> ${descLimpa}`;
+            enviarTelegram(textoTelegram);
+        });
+
+        res.status(201).json({
+            message: "Chamado aberto com sucesso!",
+            id: novaOsId
+        });
+    });
+});
+
 const PORT = 3000;
 app.listen(PORT, () => console.log(`🚀 SEC-H rodando na porta ${PORT}`));
