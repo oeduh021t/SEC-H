@@ -869,6 +869,20 @@ app.get('/api/chamados/:id', permitirApenas(['admin', 'coordenador', 'tecnico', 
 
             u.nome as solicitante_nome,
 
+            -- 🔧 Técnico Responsável Efetivo (garante exibição mesmo se concluído via modo rápido)
+            COALESCE(
+                NULLIF(c.tecnico_responsavel, ''),
+                ut.nome,
+                (
+                    SELECT h.tecnico_nome 
+                    FROM chamados_historico h 
+                    WHERE h.chamado_id = c.id 
+                      AND h.tecnico_nome IS NOT NULL 
+                      AND h.tecnico_nome NOT IN ('Sistema', 'Almoxarifado', 'Sistema / Faturamento')
+                    ORDER BY h.id DESC LIMIT 1
+                )
+            ) AS tecnico_responsavel_efetivo,
+
             -- 💰 Custo do serviço com prioridade no orçamento aprovado
             COALESCE(
                 (
@@ -940,6 +954,7 @@ app.get('/api/chamados/:id', permitirApenas(['admin', 'coordenador', 'tecnico', 
         LEFT JOIN setores sp ON s.setor_pai_id = sp.id
         LEFT JOIN fornecedores f ON COALESCE(c.fornecedor_id, c.fornecedor_externo_id) = f.id
         LEFT JOIN usuarios u ON COALESCE(c.usuario_abertura_id, c.usuario_id) = u.id
+        LEFT JOIN usuarios ut ON c.tecnico_id = ut.id
         WHERE c.id = ?
     `;
 
@@ -1212,6 +1227,33 @@ app.put('/api/chamados/:id/atualizar', permitirApenas(['admin', 'coordenador', '
                 });
             });
         });
+    });
+});
+
+// ✍️ ASSINATURA DIGITAL NA IMPRESSÃO DA OS
+app.patch('/api/chamados/:id/assinar', permitirApenas(['admin', 'coordenador', 'tecnico', 'usuario']), (req, res) => {
+    const { id } = req.params;
+    const { tipo, assinaturaBase64, nome } = req.body;
+
+    if (!['tecnico', 'setor'].includes(tipo) || !assinaturaBase64 || !nome) {
+        return res.status(400).json({ error: "Dados de assinatura incompletos." });
+    }
+
+    const colAssinatura = tipo === 'tecnico' ? 'assinatura_tecnico' : 'assinatura_setor';
+    const colNome = tipo === 'tecnico' ? 'nome_tecnico' : 'nome_setor';
+
+    const sql = `UPDATE chamados SET ${colAssinatura} = ?, ${colNome} = ? WHERE id = ?`;
+    db.query(sql, [assinaturaBase64, nome.trim(), id], (err) => {
+        if (err) return res.status(500).json({ error: err.message });
+
+        const papel = tipo === 'tecnico' ? 'Técnico Executor' : 'Responsável pelo Setor';
+        const logHist = `[✍️ ASSINATURA DIGITAL] Assinado por ${nome.trim()} (${papel}).`;
+        db.query(
+            `INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro) VALUES (?, ?, ?, 'Concluído', NOW())`,
+            [id, nome.trim(), logHist]
+        );
+
+        res.json({ message: "Assinatura salva com sucesso!" });
     });
 });
 
