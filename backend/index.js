@@ -2154,10 +2154,21 @@ app.patch('/api/equipamentos/:id/parametros-calibracao', permitirApenas(['admin'
 // -------------------------------------------------------------------------
 // ROTAS DE USUÁRIOS
 // -------------------------------------------------------------------------
-app.get('/api/usuarios', permitirApenas(['admin']), (req, res) => {
-    db.query("SELECT id, nome, login, nivel FROM usuarios WHERE (ativo = 1 OR ativo IS NULL) ORDER BY nome ASC", (err, result) => {
+
+// Liberado para coordenador e tecnico também poderem listar colaboradores no módulo de EPIs
+app.get('/api/usuarios', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
+    const incluirInativos = req.query.todos === '1';
+    const whereClause = incluirInativos ? '' : 'WHERE (ativo = 1 OR ativo IS NULL)';
+
+    const query = `
+        SELECT id, nome, login, nivel, COALESCE(ativo, 1) AS ativo
+        FROM usuarios
+        ${whereClause}
+        ORDER BY nome ASC
+    `;
+    db.query(query, (err, result) => {
         if (err) return res.status(500).json(err);
-        res.json(result);
+        res.json(result || []);
     });
 });
 
@@ -2202,7 +2213,6 @@ app.delete('/api/usuarios/:id', permitirApenas(['admin']), (req, res) => {
     const { id } = req.params;
     if (id == "1") return res.status(403).json({ error: "Não é possível excluir o administrador mestre." });
 
-    // Em vez de DELETE físico, desativa o usuário
     const query = "UPDATE usuarios SET ativo = 0 WHERE id = ?";
     db.query(query, [id], (err) => {
         if (err) return res.status(500).json({ error: err.message });
@@ -2210,89 +2220,25 @@ app.delete('/api/usuarios/:id', permitirApenas(['admin']), (req, res) => {
     });
 });
 
-app.post('/api/login', (req, res) => {
-    const { login, senha } = req.body;
-    const query = "SELECT * FROM usuarios WHERE LOWER(login) = LOWER(?) LIMIT 1";
-
-    db.query(query, [login], async (err, results) => {
-        if (err) return res.status(500).json({ error: "Erro no banco" });
-        if (results.length === 0) return res.status(401).json({ error: "Usuário não encontrado" });
-
-        const user = results[0];
-
-        // Bloqueio imediato para usuário desativado
-        if (user.ativo === 0 || user.ativo === false) {
-            return res.status(403).json({ error: "Este usuário foi desativado. Contate o administrador do sistema." });
-        }
-
-        const senhaCorreta = await bcrypt.compare(senha, user.senha);
-
-        if (senhaCorreta) {
-            res.json({ id: user.id, nome: user.nome, nivel: user.nivel });
-        } else {
-            res.status(401).json({ error: "Senha incorreta" });
-        }
-    });
-});
-
-app.patch('/api/usuarios/alterar-senha', permitirApenas(['admin', 'coordenador', 'tecnico', 'usuario']), async (req, res) => {
-    const { id, senhaAtual, novaSenha } = req.body;
-
-    if (!id || !senhaAtual || !novaSenha) {
-        return res.status(400).json({ error: "Preencha todos os campos." });
-    }
-
-    db.query("SELECT senha, ativo FROM usuarios WHERE id = ?", [id], async (err, results) => {
-        if (err || results.length === 0) return res.status(500).json({ error: "Usuário não encontrado." });
-
-        const user = results[0];
-
-        if (user.ativo === 0 || user.ativo === false) {
-            return res.status(403).json({ error: "Usuário desativado." });
-        }
-
-        const hashBanco = user.senha;
-        try {
-            const senhaOk = await bcrypt.compare(senhaAtual, hashBanco);
-            if (!senhaOk) {
-                return res.status(401).json({ error: "A senha atual está incorreta." });
-            }
-
-            const novoHash = await bcrypt.hash(novaSenha, saltRounds);
-            db.query("UPDATE usuarios SET senha = ? WHERE id = ?", [novoHash, id], (err) => {
-                if (err) return res.status(500).json({ error: "Erro ao salvar nova senha." });
-                res.json({ message: "Senha alterada com sucesso!" });
-            });
-        } catch (e) {
-            res.status(500).json({ error: "Erro interno no servidor." });
-        }
-    });
-});
-
-app.get('/api/tecnicos', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
-    const query = `
-        SELECT id, nome 
-        FROM usuarios 
-        WHERE nivel IN ('tecnico', 'admin', 'coordenador') 
-          AND (ativo = 1 OR ativo IS NULL)
-        ORDER BY nome ASC
-    `;
-    db.query(query, (err, result) => {
+// Nova rota para reativar usuário desativado
+app.patch('/api/usuarios/:id/reativar', permitirApenas(['admin']), (req, res) => {
+    const { id } = req.params;
+    db.query("UPDATE usuarios SET ativo = 1 WHERE id = ?", [id], (err) => {
         if (err) return res.status(500).json({ error: err.message });
-        res.json(result || []);
+        res.json({ message: "Acesso reativado com sucesso!" });
     });
 });
 
-// -------------------------------------------------------------------------
-// MÓDULO DE EPIs
-// -------------------------------------------------------------------------
-app.get('/api/epis', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
+// =========================================================================
+// MÓDULO COMPLETO DE EPIs (NR-6) — CATÁLOGO, ENTREGAS, ESTOQUE E HISTÓRICO
+// =========================================================================
+
+// 1. LISTAR CATÁLOGO DE EPIs
+app.get('/api/epis/catalogo', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
     const query = `
-        SELECT f.id, f.usuario_id, u.nome as usuario_nome, u.login as usuario_login,
-               f.data_entrega, f.observacao, f.url_termo, f.data_cadastro
-        FROM epis_fichas f
-        JOIN usuarios u ON f.usuario_id = u.id
-        ORDER BY f.data_entrega DESC, f.id DESC
+        SELECT * FROM epis_catalogo
+        WHERE ativo = 1
+        ORDER BY nome ASC
     `;
     db.query(query, (err, results) => {
         if (err) return res.status(500).json({ error: err.message });
@@ -2300,36 +2246,284 @@ app.get('/api/epis', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, 
     });
 });
 
+// 2. CADASTRAR NOVO EPI NO CATÁLOGO
+app.post('/api/epis/catalogo', permitirApenas(['admin', 'coordenador']), (req, res) => {
+    const { nome, categoria, numero_ca, validade_ca, vida_util_dias, estoque_atual, estoque_minimo } = req.body;
+
+    if (!nome || !numero_ca) {
+        return res.status(400).json({ error: "Nome do EPI e Número do C.A. são obrigatórios." });
+    }
+
+    const query = `
+        INSERT INTO epis_catalogo (nome, categoria, numero_ca, validade_ca, vida_util_dias, estoque_atual, estoque_minimo)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    `;
+    const values = [
+        nome.trim(),
+        categoria || 'Geral',
+        numero_ca.trim(),
+        validade_ca || null,
+        Number(vida_util_dias) || 180,
+        Number(estoque_atual) || 0,
+        Number(estoque_minimo) || 2
+    ];
+
+    db.query(query, values, (err, result) => {
+        if (err) return res.status(500).json({ error: err.message });
+        res.status(201).json({ message: "EPI cadastrado no catálogo!", id: result.insertId });
+    });
+});
+
+// 3. ATUALIZAR EPI / REPOR ESTOQUE NO CATÁLOGO
+app.put('/api/epis/catalogo/:id', permitirApenas(['admin', 'coordenador']), (req, res) => {
+    const { id } = req.params;
+    const { nome, categoria, numero_ca, validade_ca, vida_util_dias, estoque_atual, estoque_minimo } = req.body;
+
+    const query = `
+        UPDATE epis_catalogo
+        SET nome = ?, categoria = ?, numero_ca = ?, validade_ca = ?,
+            vida_util_dias = ?, estoque_atual = ?, estoque_minimo = ?
+        WHERE id = ?
+    `;
+    const values = [
+        nome,
+        categoria || 'Geral',
+        numero_ca,
+        validade_ca || null,
+        Number(vida_util_dias) || 180,
+        Number(estoque_atual) || 0,
+        Number(estoque_minimo) || 2,
+        id
+    ];
+
+    db.query(query, values, (err) => {
+        if (err) return res.status(500).json({ error: err.message });
+        res.json({ message: "EPI atualizado com sucesso!" });
+    });
+});
+
+// 4. LISTAR TODAS AS ENTREGAS COM SEUS ITENS (PARA PAINEL E RELATÓRIOS)
+app.get('/api/epis', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
+    const query = `
+        SELECT 
+            e.id AS entrega_id,
+            e.usuario_id,
+            u.nome AS usuario_nome,
+            u.login AS usuario_login,
+            u.nivel AS usuario_nivel,
+            e.data_entrega,
+            e.url_termo,
+            (e.assinatura_base64 IS NOT NULL AND e.assinatura_base64 != '') AS possui_assinatura_digital,
+            e.observacao,
+            i.id AS item_id,
+            i.epi_id,
+            COALESCE(c.nome, i.descricao_avulsa) AS epi_nome,
+            c.categoria AS epi_categoria,
+            i.numero_ca_momento AS numero_ca,
+            i.quantidade,
+            i.motivo_entrega,
+            i.data_vencimento_uso,
+            i.status_item,
+            i.data_devolucao,
+            DATEDIFF(i.data_vencimento_uso, CURDATE()) AS dias_para_vencer
+        FROM epis_entregas e
+        JOIN usuarios u ON e.usuario_id = u.id
+        JOIN epis_entrega_itens i ON i.entrega_id = e.id
+        LEFT JOIN epis_catalogo c ON i.epi_id = c.id
+        ORDER BY e.data_entrega DESC, e.id DESC, i.id ASC
+    `;
+
+    db.query(query, (err, results) => {
+        if (err) return res.status(500).json({ error: err.message });
+        res.json(results || []);
+    });
+});
+
+// 5. PRONTUÁRIO COMPLETO DE UM COLABORADOR (HISTÓRICO + TERMO PARA IMPRESSÃO)
+app.get('/api/epis/colaborador/:usuario_id', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
+    const { usuario_id } = req.params;
+    const query = `
+        SELECT 
+            e.id AS entrega_id,
+            e.data_entrega,
+            e.url_termo,
+            e.assinatura_base64,
+            e.observacao,
+            resp.nome AS responsavel_nome,
+            i.id AS item_id,
+            COALESCE(c.nome, i.descricao_avulsa) AS epi_nome,
+            i.numero_ca_momento AS numero_ca,
+            i.quantidade,
+            i.motivo_entrega,
+            i.data_vencimento_uso,
+            i.status_item,
+            i.data_devolucao,
+            i.motivo_devolucao,
+            DATEDIFF(i.data_vencimento_uso, CURDATE()) AS dias_para_vencer
+        FROM epis_entregas e
+        JOIN epis_entrega_itens i ON i.entrega_id = e.id
+        LEFT JOIN epis_catalogo c ON i.epi_id = c.id
+        LEFT JOIN usuarios resp ON e.responsavel_id = resp.id
+        WHERE e.usuario_id = ?
+        ORDER BY e.data_entrega DESC, e.id DESC
+    `;
+
+    db.query(query, [usuario_id], (err, results) => {
+        if (err) return res.status(500).json({ error: err.message });
+        res.json(results || []);
+    });
+});
+
+// 6. REGISTRAR NOVA ENTREGA (MÚLTIPLOS EPIs + BAIXA DE ESTOQUE + ASSINATURA OU PDF)
 app.post('/api/epis', permitirApenas(['admin', 'coordenador', 'tecnico']), uploadDocumento.single('termo_pdf'), (req, res) => {
-    const { usuario_id, data_entrega, observacao } = req.body;
+    const { usuario_id, responsavel_id, data_entrega, observacao, assinatura_base64, itens } = req.body;
 
     if (!usuario_id) {
-        return res.status(400).json({ error: "Selecione o colaborador que recebeu o EPI." });
+        return res.status(400).json({ error: "Selecione o colaborador." });
+    }
+
+    let listaItens = [];
+    try {
+        listaItens = typeof itens === 'string' ? JSON.parse(itens) : itens;
+    } catch (e) {
+        return res.status(400).json({ error: "Formato inválido da lista de EPIs." });
+    }
+
+    if (!Array.isArray(listaItens) || listaItens.length === 0) {
+        return res.status(400).json({ error: "Adicione pelo menos um EPI na entrega." });
     }
 
     const url_termo = req.file ? `/uploads/${req.file.filename}` : null;
     const v_data = data_entrega || new Date().toISOString().split('T')[0];
 
-    const query = `
-        INSERT INTO epis_fichas (usuario_id, data_entrega, observacao, url_termo)
-        VALUES (?, ?, ?, ?)
-    `;
-    const values = [Number(usuario_id), v_data, observacao || null, url_termo];
+    db.beginTransaction((err) => {
+        if (err) return res.status(500).json({ error: err.message });
 
-    db.query(query, values, (err, result) => {
-        if (err) {
-            console.error("❌ Erro ao salvar registro de EPI:", err.message);
-            return res.status(500).json({ error: err.message });
-        }
-        res.status(201).json({ message: "Registro de EPI salvo com sucesso! 🥽✅", id: result.insertId });
+        const sqlEntrega = `
+            INSERT INTO epis_entregas (usuario_id, responsavel_id, data_entrega, url_termo, assinatura_base64, observacao)
+            VALUES (?, ?, ?, ?, ?, ?)
+        `;
+        const valEntrega = [
+            Number(usuario_id),
+            responsavel_id ? Number(responsavel_id) : null,
+            v_data,
+            url_termo,
+            assinatura_base64 || null,
+            observacao || null
+        ];
+
+        db.query(sqlEntrega, valEntrega, (err, resultEntrega) => {
+            if (err) {
+                return db.rollback(() => res.status(500).json({ error: err.message }));
+            }
+
+            const entregaId = resultEntrega.insertId;
+
+            // Insere cada item e dá baixa no estoque quando vinculado ao catálogo
+            const tarefas = listaItens.map(item => {
+                return new Promise((resolve, reject) => {
+                    const qtd = Number(item.quantidade) || 1;
+                    const vidaDias = Number(item.vida_util_dias) || 180;
+
+                    // Calcula data de vencimento se não vier preenchida
+                    let dataVenc = item.data_vencimento_uso || null;
+                    if (!dataVenc && vidaDias > 0) {
+                        const dt = new Date(v_data + 'T12:00:00');
+                        dt.setDate(dt.getDate() + vidaDias);
+                        dataVenc = dt.toISOString().split('T')[0];
+                    }
+
+                    const sqlItem = `
+                        INSERT INTO epis_entrega_itens 
+                        (entrega_id, epi_id, descricao_avulsa, numero_ca_momento, quantidade, motivo_entrega, data_vencimento_uso)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                    `;
+                    const valItem = [
+                        entregaId,
+                        item.epi_id ? Number(item.epi_id) : null,
+                        item.descricao_avulsa || null,
+                        item.numero_ca || '---',
+                        qtd,
+                        item.motivo_entrega || 'Primeira Entrega',
+                        dataVenc
+                    ];
+
+                    db.query(sqlItem, valItem, (errItem) => {
+                        if (errItem) return reject(errItem);
+
+                        if (item.epi_id) {
+                            db.query(
+                                `UPDATE epis_catalogo SET estoque_atual = GREATEST(0, estoque_atual - ?) WHERE id = ?`,
+                                [qtd, Number(item.epi_id)],
+                                (errEst) => (errEst ? reject(errEst) : resolve())
+                            );
+                        } else {
+                            resolve();
+                        }
+                    });
+                });
+            });
+
+            Promise.all(tarefas)
+                .then(() => {
+                    db.commit((errCommit) => {
+                        if (errCommit) {
+                            return db.rollback(() => res.status(500).json({ error: errCommit.message }));
+                        }
+                        res.status(201).json({
+                            message: "Entrega de EPIs registrada com sucesso! 🥽✅",
+                            entrega_id: entregaId
+                        });
+                    });
+                })
+                .catch((errTask) => {
+                    db.rollback(() => res.status(500).json({ error: errTask.message }));
+                });
+        });
     });
 });
 
+// 7. REGISTRAR DEVOLUÇÃO OU DESCARTE DE UM ITEM (SEM APAGAR HISTÓRICO)
+app.put('/api/epis/itens/:item_id/devolver', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
+    const { item_id } = req.params;
+    const { status_item, motivo_devolucao, retornar_estoque } = req.body;
+
+    const novoStatus = status_item === 'Descartado' ? 'Descartado' : 'Devolvido';
+
+    db.query(`SELECT epi_id, quantidade FROM epis_entrega_itens WHERE id = ?`, [item_id], (err, rows) => {
+        if (err || rows.length === 0) {
+            return res.status(404).json({ error: "Item de EPI não encontrado." });
+        }
+
+        const item = rows[0];
+        const sqlUpd = `
+            UPDATE epis_entrega_itens
+            SET status_item = ?, data_devolucao = CURDATE(), motivo_devolucao = ?
+            WHERE id = ?
+        `;
+
+        db.query(sqlUpd, [novoStatus, motivo_devolucao || null, item_id], (errUpd) => {
+            if (errUpd) return res.status(500).json({ error: errUpd.message });
+
+            // Se foi devolvido em boas condições e marcado para voltar ao estoque
+            if (retornar_estoque && item.epi_id && novoStatus === 'Devolvido') {
+                db.query(
+                    `UPDATE epis_catalogo SET estoque_atual = estoque_atual + ? WHERE id = ?`,
+                    [item.quantidade, item.epi_id]
+                );
+            }
+
+            res.json({ message: `EPI marcado como ${novoStatus}!` });
+        });
+    });
+});
+
+// 8. EXCLUIR ENTREGA (APENAS PARA CORREÇÃO DE LANÇAMENTO ERRADO)
 app.delete('/api/epis/:id', permitirApenas(['admin', 'coordenador']), (req, res) => {
     const { id } = req.params;
-    db.query("DELETE FROM epis_fichas WHERE id = ?", [id], (err) => {
+    db.query("DELETE FROM epis_entregas WHERE id = ?", [id], (err) => {
         if (err) return res.status(500).json({ error: err.message });
-        res.json({ message: "Registro de EPI removido!" });
+        res.json({ message: "Registro de entrega removido!" });
     });
 });
 
@@ -3778,57 +3972,166 @@ app.post('/api/locais-estoque', permitirApenas(['admin', 'coordenador']), (req, 
     });
 });
 
-// FORNECEDORES
+// =========================================================================
+// MÓDULO DE FORNECEDORES (COM VIGÊNCIA CONTRATUAL, SLA E PROTEÇÃO)
+// =========================================================================
+
+// 1. LISTAR FORNECEDORES (COM CÁLCULO DE VENCIMENTO DO CONTRATO E TOTAL DE OSs)
 app.get('/api/fornecedores', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
-    const query = "SELECT id, nome_fantasia, razao_social, cnpj, contato, telefone, email, especialidade, status, contrato_url FROM fornecedores ORDER BY nome_fantasia ASC";
+    const query = `
+        SELECT 
+            f.id, f.nome_fantasia, f.razao_social, f.cnpj, f.contato, 
+            f.telefone, f.email, f.especialidade, f.numero_contrato, 
+            f.vencimento_contrato, f.sla_horas, f.observacoes,
+            f.status, f.contrato_url,
+            DATEDIFF(f.vencimento_contrato, CURDATE()) AS dias_vencimento_contrato,
+            (SELECT COUNT(*) FROM chamados c WHERE c.fornecedor_id = f.id OR c.fornecedor_externo_id = f.id) AS total_os
+        FROM fornecedores f
+        ORDER BY f.nome_fantasia ASC
+    `;
     db.query(query, (err, result) => {
         if (err) return res.status(500).json({ error: err.message });
         res.json(result || []);
     });
 });
 
+// 2. CADASTRAR NOVO FORNECEDOR
 app.post('/api/fornecedores', permitirApenas(['admin', 'coordenador', 'tecnico']), uploadDocumento.single('contrato'), (req, res) => {
-    const { nome_fantasia, razao_social, cnpj, contato, telefone, email, especialidade } = req.body;
+    const { 
+        nome_fantasia, razao_social, cnpj, contato, telefone, email, 
+        especialidade, numero_contrato, vencimento_contrato, sla_horas, observacoes, status 
+    } = req.body;
+
+    if (!nome_fantasia || !nome_fantasia.trim()) {
+        return res.status(400).json({ error: "O Nome Fantasia é obrigatório." });
+    }
+
     const contrato_url = req.file ? `/uploads/${req.file.filename}` : null;
+    const cnpjLimpo = cnpj && cnpj.trim() !== '' ? cnpj.trim() : null;
 
-    const query = "INSERT INTO fornecedores (nome_fantasia, razao_social, cnpj, contato, telefone, email, especialidade, status, contrato_url) VALUES (?, ?, ?, ?, ?, ?, ?, 'Ativo', ?)";
-    const values = [nome_fantasia, razao_social || null, cnpj || null, contato || null, telefone || null, email || null, especialidade || null, contrato_url];
+    const inserirFornecedor = () => {
+        const query = `
+            INSERT INTO fornecedores 
+            (nome_fantasia, razao_social, cnpj, contato, telefone, email, especialidade, numero_contrato, vencimento_contrato, sla_horas, observacoes, status, contrato_url) 
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `;
+        const values = [
+            nome_fantasia.trim(),
+            razao_social || null,
+            cnpjLimpo,
+            contato || null,
+            telefone || null,
+            email || null,
+            especialidade || null,
+            numero_contrato || null,
+            vencimento_contrato && vencimento_contrato !== '' ? vencimento_contrato : null,
+            sla_horas && sla_horas !== '' ? Number(sla_horas) : null,
+            observacoes || null,
+            status || 'Ativo',
+            contrato_url
+        ];
 
-    db.query(query, values, (err, result) => {
-        if (err) return res.status(500).json({ error: err.message });
-        res.json({ message: "Fornecedor cadastrado com sucesso!", id: result.insertId, contrato_url });
-    });
-});
-
-app.put('/api/fornecedores/:id', permitirApenas(['admin', 'coordenador', 'tecnico']), uploadDocumento.single('contrato'), (req, res) => {
-    const { id } = req.params;
-    const { nome_fantasia, razao_social, cnpj, contato, telefone, email, especialidade, status } = req.body;
-
-    if (req.file) {
-        const contrato_url = `/uploads/${req.file.filename}`;
-        const query = "UPDATE fornecedores SET nome_fantasia=?, razao_social=?, cnpj=?, contato=?, telefone=?, email=?, especialidade=?, status=?, contrato_url=? WHERE id=?";
-        const values = [nome_fantasia, razao_social || null, cnpj || null, contato || null, telefone || null, email || null, especialidade || null, status, contrato_url, id];
-
-        db.query(query, values, (err) => {
+        db.query(query, values, (err, result) => {
             if (err) return res.status(500).json({ error: err.message });
-            res.json({ message: "Fornecedor atualizado com sucesso!", contrato_url });
+            res.status(201).json({ message: "Fornecedor cadastrado com sucesso!", id: result.insertId, contrato_url });
+        });
+    };
+
+    // Valida CNPJ duplicado se informado
+    if (cnpjLimpo) {
+        db.query("SELECT id, nome_fantasia FROM fornecedores WHERE cnpj = ? LIMIT 1", [cnpjLimpo], (errCheck, rows) => {
+            if (!errCheck && rows && rows.length > 0) {
+                return res.status(400).json({ error: `Já existe um fornecedor cadastrado com este CNPJ (${rows[0].nome_fantasia}).` });
+            }
+            inserirFornecedor();
         });
     } else {
-        const query = "UPDATE fornecedores SET nome_fantasia=?, razao_social=?, cnpj=?, contato=?, telefone=?, email=?, especialidade=?, status=? WHERE id=?";
-        const values = [nome_fantasia, razao_social || null, cnpj || null, contato || null, telefone || null, email || null, especialidade || null, status, id];
-
-        db.query(query, values, (err) => {
-            if (err) return res.status(500).json({ error: err.message });
-            res.json({ message: "Fornecedor atualizado com sucesso!" });
-        });
+        inserirFornecedor();
     }
 });
 
-app.delete('/api/fornecedores/:id', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
+// 3. ATUALIZAR FORNECEDOR
+app.put('/api/fornecedores/:id', permitirApenas(['admin', 'coordenador', 'tecnico']), uploadDocumento.single('contrato'), (req, res) => {
     const { id } = req.params;
-    db.query("DELETE FROM fornecedores WHERE id = ?", [id], (err) => {
+    const { 
+        nome_fantasia, razao_social, cnpj, contato, telefone, email, 
+        especialidade, numero_contrato, vencimento_contrato, sla_horas, observacoes, status 
+    } = req.body;
+
+    const novoContratoUrl = req.file ? `/uploads/${req.file.filename}` : null;
+
+    const query = `
+        UPDATE fornecedores SET 
+            nome_fantasia = ?,
+            razao_social = ?,
+            cnpj = ?,
+            contato = ?,
+            telefone = ?,
+            email = ?,
+            especialidade = ?,
+            numero_contrato = ?,
+            vencimento_contrato = ?,
+            sla_horas = ?,
+            observacoes = ?,
+            status = ?,
+            contrato_url = COALESCE(?, contrato_url)
+        WHERE id = ?
+    `;
+
+    const values = [
+        nome_fantasia.trim(),
+        razao_social || null,
+        cnpj && cnpj.trim() !== '' ? cnpj.trim() : null,
+        contato || null,
+        telefone || null,
+        email || null,
+        especialidade || null,
+        numero_contrato || null,
+        vencimento_contrato && vencimento_contrato !== '' ? vencimento_contrato : null,
+        sla_horas && sla_horas !== '' ? Number(sla_horas) : null,
+        observacoes || null,
+        status || 'Ativo',
+        novoContratoUrl,
+        id
+    ];
+
+    db.query(query, values, (err) => {
         if (err) return res.status(500).json({ error: err.message });
-        res.json({ message: "Fornecedor removido com sucesso!" });
+        res.json({ message: "Fornecedor atualizado com sucesso!", contrato_url: novoContratoUrl });
+    });
+});
+
+// 4. EXCLUIR OU INATIVAR FORNECEDOR (PROTEÇÃO CONTRA QUEBRA DE HISTÓRICO)
+app.delete('/api/fornecedores/:id', permitirApenas(['admin', 'coordenador']), (req, res) => {
+    const { id } = req.params;
+
+    const sqlCheck = `
+        SELECT 
+            (SELECT COUNT(*) FROM chamados WHERE fornecedor_id = ? OR fornecedor_externo_id = ?) AS qtd_os,
+            (SELECT COUNT(*) FROM notas_fiscais WHERE fornecedor_id = ?) AS qtd_nf,
+            (SELECT COUNT(*) FROM orcamentos_externos WHERE fornecedor_id = ?) AS qtd_orc
+    `;
+
+    db.query(sqlCheck, [id, id, id, id], (err, rows) => {
+        if (err) return res.status(500).json({ error: err.message });
+
+        const vinculos = (rows[0]?.qtd_os || 0) + (rows[0]?.qtd_nf || 0) + (rows[0]?.qtd_orc || 0);
+
+        if (vinculos > 0) {
+            // Se já possui histórico financeiro ou técnico, apenas inativa para preservar auditoria
+            db.query("UPDATE fornecedores SET status = 'Inativo' WHERE id = ?", [id], (errUp) => {
+                if (errUp) return res.status(500).json({ error: errUp.message });
+                return res.json({ 
+                    inativado: true,
+                    message: `Este fornecedor possui ${vinculos} registro(s) vinculado(s) (OS/NF/Orçamentos). Para preservar o histórico, ele foi marcado como INATIVO.` 
+                });
+            });
+        } else {
+            db.query("DELETE FROM fornecedores WHERE id = ?", [id], (errDel) => {
+                if (errDel) return res.status(500).json({ error: errDel.message });
+                return res.json({ inativado: false, message: "Fornecedor removido permanentemente!" });
+            });
+        }
     });
 });
 
@@ -7143,7 +7446,7 @@ app.delete('/api/solicitacoes-compra/anexos/:anexo_id', permitirApenas(['admin',
 // ==========================================
 // 🔍 1. DADOS DO EXTRATO CONSOLIDADO DO FORNECEDOR (JSON PARA A TELA)
 // ==========================================
-app.get('/api/fornecedores/:id/extrato-completo', (req, res) => {
+app.get('/api/fornecedores/:id/extrato-completo', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
     const fornecedorId = req.params.id;
     const { data_inicio, data_fim } = req.query;
 
