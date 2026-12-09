@@ -567,10 +567,30 @@ const enviarTelegram = async (mensagem) => {
 // ROTAS DE EQUIPAMENTOS
 // -------------------------------------------------------------------------
 app.get('/api/equipamentos', permitirApenas(['admin', 'coordenador', 'tecnico', 'usuario']), (req, res) => {
-    const query = `SELECT e.*, s.nome as setor_nome FROM equipamentos e LEFT JOIN setores s ON e.setor_id = s.id ORDER BY e.id DESC`;
+    const query = `
+        WITH RECURSIVE ArvoreSetores AS (
+            SELECT id, setor_pai_id, nome, CAST(nome AS CHAR(1000)) AS caminho
+            FROM setores
+            WHERE setor_pai_id IS NULL OR setor_pai_id = 0
+
+            UNION ALL
+
+            SELECT filho.id, filho.setor_pai_id, filho.nome, CONCAT(pai.caminho, ' > ', filho.nome)
+            FROM setores filho
+            INNER JOIN ArvoreSetores pai ON filho.setor_pai_id = pai.id
+        )
+        SELECT 
+            e.*, 
+            s.nome AS setor_nome,
+            COALESCE(a.caminho, s.nome) AS setor_completo
+        FROM equipamentos e
+        LEFT JOIN setores s ON e.setor_id = s.id
+        LEFT JOIN ArvoreSetores a ON e.setor_id = a.id
+        ORDER BY e.id DESC
+    `;
     db.query(query, (err, result) => {
         if (err) return res.status(500).json({ error: err.message });
-        res.json(result);
+        res.json(result || []);
     });
 });
 

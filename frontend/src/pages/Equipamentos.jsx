@@ -57,6 +57,13 @@ const Equipamentos = () => {
     return `https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=${encodeURIComponent(urlDestino)}`
   }
 
+  // Resolve o caminho completo do setor (usa setor_completo do back-end ou busca na árvore carregada em setores)
+  const obterCaminhoSetor = (equip) => {
+    if (equip?.setor_completo) return equip.setor_completo;
+    const setorEncontrado = (setores || []).find((s) => String(s.id) === String(equip?.setor_id));
+    return setorEncontrado?.nome || equip?.setor_nome || 'Setor não definido';
+  };
+
   const carregarDados = () => {
     fetch(`${API_URL}/equipamentos`, {
       headers: { "x-usuario-nivel": obterNivelUsuario() }
@@ -198,15 +205,17 @@ const Equipamentos = () => {
     })
   }
 
-  // FILTRAGEM MULTI-CAMPO EM TEMPO REAL
+  // FILTRAGEM MULTI-CAMPO EM TEMPO REAL (INCLUI CAMINHO HIERÁRQUICO COMPLETO DO SETOR)
   const equipamentosFiltrados = (equipamentos || []).filter(e => {
     if (!e) return false;
     const termo = busca.toLowerCase();
+    const caminhoSetor = obterCaminhoSetor(e).toLowerCase();
     const matchesBusca = 
       (e.nome && e.nome.toLowerCase().includes(termo)) ||
       (e.patrimonio && e.patrimonio.toLowerCase().includes(termo)) ||
       (e.num_serie && e.num_serie.toLowerCase().includes(termo)) ||
-      (e.fabricante && e.fabricante.toLowerCase().includes(termo));
+      (e.fabricante && e.fabricante.toLowerCase().includes(termo)) ||
+      caminhoSetor.includes(termo);
 
     const matchesSetor = filtroSetor === 'todos' || String(e.setor_id) === String(filtroSetor);
     const matchesStatus = filtroStatus === 'todos' || e.status === filtroStatus;
@@ -336,7 +345,7 @@ const Equipamentos = () => {
             <label className="text-[10px] font-black text-slate-400 uppercase mb-1 block">Busca Global</label>
             <input
               type="text"
-              placeholder="🔍 Nome, patrimônio, série..."
+              placeholder="🔍 Nome, patrimônio, setor, série..."
               className="w-full p-2.5 border-2 border-slate-100 rounded-xl outline-none focus:border-blue-500 transition-all text-xs font-bold bg-slate-50 text-black"
               value={busca}
               onChange={e => { setBusca(e.target.value); setPaginaAtual(1); }}
@@ -383,120 +392,136 @@ const Equipamentos = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-50 text-xs">
-              {equipamentosPaginados.map(e => (
-                <tr key={e.id} className="hover:bg-slate-50/50 transition-colors group text-dark">
-                  
-                  {/* COLUNA COM O TOOLTIP FLUTUANTE */}
-                  <td className="p-5 relative">
-                    <div className="relative group/tooltip flex items-center gap-3 w-fit cursor-pointer">
-                      
-                      {/* Miniatura da Foto */}
-                      {e.foto_equipamento ? (
-                        <img src={`${BASE_URL}${e.foto_equipamento}`} alt="Ativo" className="w-10 h-10 rounded-xl object-cover border border-slate-200 shrink-0 shadow-sm" />
-                      ) : (
-                        <div className="w-10 h-10 rounded-xl bg-slate-100 flex items-center justify-center text-slate-400 font-black text-xs border border-slate-200 shrink-0">
-                          {e.nome ? e.nome.substring(0,2).toUpperCase() : 'EQ'}
-                        </div>
-                      )}
-                      
-                      <div>
-                        <div className="font-black text-slate-700 uppercase tracking-tight hover:text-blue-600 transition-colors flex items-center gap-1.5">
-                          {e.nome}
-                          {(e.exige_calibracao === 1 || e.exige_calibracao === true) && (
-                            <span className="text-[9px] bg-purple-100 text-purple-700 font-bold px-1.5 py-0.5 rounded" title="Equipamento com Calibração Obrigatória (ANVISA)">
-                              ⚖️ Metrologia
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-[10px] text-blue-600 font-bold uppercase tracking-wide mt-0.5">{e.setor_nome || 'Setor não definido'}</div>
-                      </div>
-
-                      {/* 🎈 BALÃO FLUTUANTE (TOOLTIP) */}
-                      <div className="absolute left-0 bottom-full mb-2 hidden group-hover/tooltip:block w-72 bg-slate-900 text-white p-4 rounded-2xl shadow-2xl z-50 text-xs space-y-2 pointer-events-none animate-in fade-in zoom-in-95 duration-150">
-                        <div className="flex justify-between items-center border-b border-slate-800 pb-2">
-                          <span className="font-black text-[10px] text-blue-400 uppercase tracking-widest">Ficha Rápida</span>
-                          <span className="font-mono text-[10px] text-slate-400">PAT: {e.patrimonio || 'S/P'}</span>
-                        </div>
-
-                        <div className="grid grid-cols-2 gap-2 text-[11px]">
-                          <div>
-                            <span className="text-slate-400 block text-[9px] uppercase font-bold">Fabricante:</span>
-                            <span className="font-bold text-slate-200">{e.fabricante || 'Não informado'}</span>
+              {equipamentosPaginados.map(e => {
+                const caminhoSetor = obterCaminhoSetor(e);
+                return (
+                  <tr key={e.id} className="hover:bg-slate-50/50 transition-colors group text-dark">
+                    
+                    {/* COLUNA COM O TOOLTIP FLUTUANTE */}
+                    <td className="p-5 relative">
+                      <div className="relative group/tooltip flex items-center gap-3 w-fit cursor-pointer">
+                        
+                        {/* Miniatura da Foto */}
+                        {e.foto_equipamento ? (
+                          <img src={`${BASE_URL}${e.foto_equipamento}`} alt="Ativo" className="w-10 h-10 rounded-xl object-cover border border-slate-200 shrink-0 shadow-sm" />
+                        ) : (
+                          <div className="w-10 h-10 rounded-xl bg-slate-100 flex items-center justify-center text-slate-400 font-black text-xs border border-slate-200 shrink-0">
+                            {e.nome ? e.nome.substring(0,2).toUpperCase() : 'EQ'}
                           </div>
-                          <div>
-                            <span className="text-slate-400 block text-[9px] uppercase font-bold">Série:</span>
-                            <span className="font-mono text-slate-200">{e.num_serie || 'N/A'}</span>
+                        )}
+                        
+                        <div>
+                          <div className="font-black text-slate-700 uppercase tracking-tight hover:text-blue-600 transition-colors flex items-center gap-1.5">
+                            {e.nome}
+                            {(e.exige_calibracao === 1 || e.exige_calibracao === true) && (
+                              <span className="text-[9px] bg-purple-100 text-purple-700 font-bold px-1.5 py-0.5 rounded" title="Equipamento com Calibração Obrigatória (ANVISA)">
+                                ⚖️ Metrologia
+                              </span>
+                            )}
                           </div>
-                          <div>
-                            <span className="text-slate-400 block text-[9px] uppercase font-bold">Valor Ativo:</span>
-                            <span className="font-mono text-green-400 font-bold">R$ {Number(e.valor || 0).toFixed(2)}</span>
-                          </div>
-                          <div>
-                            <span className="text-slate-400 block text-[9px] uppercase font-bold">Última Preventiva:</span>
-                            <span className="font-mono text-slate-200">{e.data_ultima_preventiva ? new Date(e.data_ultima_preventiva).toLocaleDateString('pt-BR') : 'Pendente'}</span>
-                          </div>
-
-                          {(e.exige_calibracao === 1 || e.exige_calibracao === true) && (
-                            <div className="col-span-2 pt-1.5 border-t border-slate-800 flex justify-between items-center">
-                              <div>
-                                <span className="text-purple-400 block text-[9px] uppercase font-bold">Calibração:</span>
-                                <span className="font-mono text-[10px] text-slate-300">{e.certificado_calibracao_atual ? `Cert: ${e.certificado_calibracao_atual}` : 'Pendente Laudo'}</span>
-                              </div>
-                              <div className="text-right">
-                                <span className="text-slate-400 block text-[9px] uppercase font-bold">Validade:</span>
-                                <span className="font-mono text-[10px] text-amber-300 font-bold">
-                                  {e.data_proxima_calibracao ? new Date(e.data_proxima_calibracao).toLocaleDateString('pt-BR') : 'Sem data'}
+                          <div className="text-[10px] font-bold uppercase tracking-wide mt-0.5 flex flex-wrap items-center gap-1">
+                            {caminhoSetor.split(" > ").map((parte, idx, arr) => (
+                              <span key={idx} className="inline-flex items-center gap-1">
+                                <span className={idx === arr.length - 1 ? "text-blue-600 font-black" : "text-slate-400"}>
+                                  {parte}
                                 </span>
-                              </div>
-                            </div>
-                          )}
+                                {idx < arr.length - 1 && <span className="text-slate-300">→</span>}
+                              </span>
+                            ))}
+                          </div>
                         </div>
 
-                        <div className="absolute left-6 top-full w-0 h-0 border-x-8 border-x-transparent border-t-8 border-t-slate-900"></div>
+                        {/* 🎈 BALÃO FLUTUANTE (TOOLTIP) */}
+                        <div className="absolute left-0 bottom-full mb-2 hidden group-hover/tooltip:block w-72 bg-slate-900 text-white p-4 rounded-2xl shadow-2xl z-50 text-xs space-y-2 pointer-events-none animate-in fade-in zoom-in-95 duration-150">
+                          <div className="flex justify-between items-center border-b border-slate-800 pb-2">
+                            <span className="font-black text-[10px] text-blue-400 uppercase tracking-widest">Ficha Rápida</span>
+                            <span className="font-mono text-[10px] text-slate-400">PAT: {e.patrimonio || 'S/P'}</span>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2 text-[11px]">
+                            <div className="col-span-2">
+                              <span className="text-slate-400 block text-[9px] uppercase font-bold">Localização Completa:</span>
+                              <span className="font-bold text-blue-300 text-[10px]">{caminhoSetor}</span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400 block text-[9px] uppercase font-bold">Fabricante:</span>
+                              <span className="font-bold text-slate-200">{e.fabricante || 'Não informado'}</span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400 block text-[9px] uppercase font-bold">Série:</span>
+                              <span className="font-mono text-slate-200">{e.num_serie || 'N/A'}</span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400 block text-[9px] uppercase font-bold">Valor Ativo:</span>
+                              <span className="font-mono text-green-400 font-bold">R$ {Number(e.valor || 0).toFixed(2)}</span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400 block text-[9px] uppercase font-bold">Última Preventiva:</span>
+                              <span className="font-mono text-slate-200">{e.data_ultima_preventiva ? new Date(e.data_ultima_preventiva).toLocaleDateString('pt-BR') : 'Pendente'}</span>
+                            </div>
+
+                            {(e.exige_calibracao === 1 || e.exige_calibracao === true) && (
+                              <div className="col-span-2 pt-1.5 border-t border-slate-800 flex justify-between items-center">
+                                <div>
+                                  <span className="text-purple-400 block text-[9px] uppercase font-bold">Calibração:</span>
+                                  <span className="font-mono text-[10px] text-slate-300">{e.certificado_calibracao_atual ? `Cert: ${e.certificado_calibracao_atual}` : 'Pendente Laudo'}</span>
+                                </div>
+                                <div className="text-right">
+                                  <span className="text-slate-400 block text-[9px] uppercase font-bold">Validade:</span>
+                                  <span className="font-mono text-[10px] text-amber-300 font-bold">
+                                    {e.data_proxima_calibracao ? new Date(e.data_proxima_calibracao).toLocaleDateString('pt-BR') : 'Sem data'}
+                                  </span>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="absolute left-6 top-full w-0 h-0 border-x-8 border-x-transparent border-t-8 border-t-slate-900"></div>
+                        </div>
+
                       </div>
+                    </td>
 
-                    </div>
-                  </td>
-
-                  <td className="p-5">
-                    <div className="text-[11px] font-mono font-black text-slate-600 bg-slate-100 inline-block px-2 py-0.5 rounded uppercase">{e.patrimonio || 'S/P'}</div>
-                    <div className="text-[10px] text-slate-400 font-bold mt-1 uppercase tracking-tighter">Série: {e.num_serie || '---'}</div>
-                  </td>
-                  <td className="p-5">
-                    <span className={`px-3 py-1 rounded-xl text-[9px] font-black uppercase tracking-wider ${
-                      e.status === 'Ativo' ? 'bg-green-50 text-green-600 border border-green-100' :
-                      e.status === 'Reserva' ? 'bg-blue-50 text-blue-600 border border-blue-100' : 
-                      e.status === 'Baixado/Quebrado' ? 'bg-red-50 text-red-600 border border-red-100' : 
-                      'bg-amber-50 text-amber-600 border border-amber-100'
-                    }`}>
-                      {e.status}
-                    </span>
-                  </td>
-                  <td className="p-5 text-center">
-                    <button 
-                      onClick={() => { setQrZoomUrl(gerarLinkQRCodeLocal(e.id)); setAtivoSelecionadoQR(e); }}
-                      className="inline-block p-1 bg-slate-50 border border-slate-100 rounded-xl hover:scale-105 transition-all shadow-sm"
-                      title="Ampliar / Imprimir QR Code"
-                    >
-                      <img src={gerarLinkQRCodeLocal(e.id)} alt="QR" className="w-8 h-8 rounded-lg" />
-                    </button>
-                  </td>
-                  <td className="p-5">
-                    <div className="flex justify-center items-center gap-1.5">
+                    <td className="p-5">
+                      <div className="text-[11px] font-mono font-black text-slate-600 bg-slate-100 inline-block px-2 py-0.5 rounded uppercase">{e.patrimonio || 'S/P'}</div>
+                      <div className="text-[10px] text-slate-400 font-bold mt-1 uppercase tracking-tighter">Série: {e.num_serie || '---'}</div>
+                    </td>
+                    <td className="p-5">
+                      <span className={`px-3 py-1 rounded-xl text-[9px] font-black uppercase tracking-wider ${
+                        e.status === 'Ativo' ? 'bg-green-50 text-green-600 border border-green-100' :
+                        e.status === 'Reserva' ? 'bg-blue-50 text-blue-600 border border-blue-100' : 
+                        e.status === 'Baixado/Quebrado' ? 'bg-red-50 text-red-600 border border-red-100' : 
+                        'bg-amber-50 text-amber-600 border border-amber-100'
+                      }`}>
+                        {e.status}
+                      </span>
+                    </td>
+                    <td className="p-5 text-center">
                       <button 
-                        onClick={() => handleAbrirChamadoRapido(e)}
-                        className="p-2 bg-amber-50 text-amber-600 hover:bg-amber-500 hover:text-white rounded-xl transition-all border border-amber-100 text-xs"
-                        title="Abrir Ordem de Serviço deste equipamento"
+                        onClick={() => { setQrZoomUrl(gerarLinkQRCodeLocal(e.id)); setAtivoSelecionadoQR(e); }}
+                        className="inline-block p-1 bg-slate-50 border border-slate-100 rounded-xl hover:scale-105 transition-all shadow-sm"
+                        title="Ampliar / Imprimir QR Code"
                       >
-                        🚨
+                        <img src={gerarLinkQRCodeLocal(e.id)} alt="QR" className="w-8 h-8 rounded-lg" />
                       </button>
-                      <Link to={`/prontuario/${e.id}`} className="p-2 bg-blue-50 text-blue-600 hover:bg-blue-600 hover:text-white rounded-xl transition-all border border-blue-100 text-xs" title="Ver Prontuário Completo">📋</Link>
-                      <button onClick={() => prepararEdicao(e)} className="p-2 bg-slate-50 text-slate-600 hover:bg-slate-700 hover:text-white rounded-xl transition-all border border-slate-200 text-xs" title="Editar">✏️</button>
-                      <button onClick={() => excluir(e.id)} className="p-2 bg-red-50 text-red-500 hover:bg-red-500 hover:text-white rounded-xl transition-all border border-red-100 text-xs" title="Excluir">🗑️</button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
+                    </td>
+                    <td className="p-5">
+                      <div className="flex justify-center items-center gap-1.5">
+                        <button 
+                          onClick={() => handleAbrirChamadoRapido(e)}
+                          className="p-2 bg-amber-50 text-amber-600 hover:bg-amber-500 hover:text-white rounded-xl transition-all border border-amber-100 text-xs"
+                          title="Abrir Ordem de Serviço deste equipamento"
+                        >
+                          🚨
+                        </button>
+                        <Link to={`/prontuario/${e.id}`} className="p-2 bg-blue-50 text-blue-600 hover:bg-blue-600 hover:text-white rounded-xl transition-all border border-blue-100 text-xs" title="Ver Prontuário Completo">📋</Link>
+                        <button onClick={() => prepararEdicao(e)} className="p-2 bg-slate-50 text-slate-600 hover:bg-slate-700 hover:text-white rounded-xl transition-all border border-slate-200 text-xs" title="Editar">✏️</button>
+                        <button onClick={() => excluir(e.id)} className="p-2 bg-red-50 text-red-500 hover:bg-red-500 hover:text-white rounded-xl transition-all border border-red-100 text-xs" title="Excluir">🗑️</button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
               {equipamentosFiltrados.length === 0 && (
                 <tr>
                   <td colSpan="5" className="p-10 text-center text-xs font-bold text-slate-400 italic">Nenhum equipamento localizado para os parâmetros informados.</td>
