@@ -4,10 +4,16 @@ import { useParams } from 'react-router-dom';
 const ChamadoRapidoSetor = () => {
   const { setorId } = useParams();
   const fileInputRef = useRef(null);
+  const autocompleteRef = useRef(null);
 
   const [setor, setSetor] = useState(null);
   const [carregandoSetor, setCarregandoSetor] = useState(true);
   const [erroSetor, setErroSetor] = useState('');
+
+  // Lista de usuários cadastrados (nível "usuario") para autocomplete
+  const [usuariosCadastrados, setUsuariosCadastrados] = useState([]);
+  const [usuarioSelecionadoId, setUsuarioSelecionadoId] = useState(null);
+  const [mostrarSugestoes, setMostrarSugestoes] = useState(false);
 
   const [solicitante, setSolicitante] = useState('');
   const [descricao, setDescricao] = useState('');
@@ -25,7 +31,65 @@ const ChamadoRapidoSetor = () => {
       })
       .catch((err) => setErroSetor(err.message))
       .finally(() => setCarregandoSetor(false));
+
+    // Carrega usuários com nível "usuario" para sugestão rápida
+    fetch('/api/publico/usuarios')
+      .then((res) => (res.ok ? res.json() : []))
+      .then((data) => setUsuariosCadastrados(Array.isArray(data) ? data : []))
+      .catch(() => setUsuariosCadastrados([]));
   }, [setorId]);
+
+  // Fecha a caixa de sugestões ao clicar fora
+  useEffect(() => {
+    const handleClickFora = (e) => {
+      if (autocompleteRef.current && !autocompleteRef.current.contains(e.target)) {
+        setMostrarSugestoes(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickFora);
+    return () => document.removeEventListener('mousedown', handleClickFora);
+  }, []);
+
+  // Normaliza texto para filtrar ignorando acentos e maiúsculas
+  const normalizar = (txt) =>
+    (txt || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+
+  const termoBusca = normalizar(solicitante.trim());
+  const sugestoesFiltradas = termoBusca
+    ? usuariosCadastrados.filter(
+        (u) =>
+          normalizar(u.nome).includes(termoBusca) ||
+          normalizar(u.ramal).includes(termoBusca)
+      )
+    : usuariosCadastrados.slice(0, 8);
+
+  const handleSelecionarUsuario = (usuario) => {
+    const textoFormatado = usuario.ramal
+      ? `${usuario.nome} • Ramal ${usuario.ramal}`
+      : usuario.nome;
+    setSolicitante(textoFormatado);
+    setUsuarioSelecionadoId(usuario.id);
+    setMostrarSugestoes(false);
+  };
+
+  const handleAlterarSolicitante = (valor) => {
+    setSolicitante(valor);
+    // Se o usuário editar manualmente após selecionar, desvincula o ID fixo
+    if (usuarioSelecionadoId) {
+      setUsuarioSelecionadoId(null);
+    }
+    setMostrarSugestoes(true);
+  };
+
+  const handleRemoverFoto = () => {
+    setFoto(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
 
   const handleEnviar = async (e) => {
     e.preventDefault();
@@ -38,6 +102,9 @@ const ChamadoRapidoSetor = () => {
       formData.append('descricao_problema', descricao.trim());
       if (solicitante.trim()) {
         formData.append('solicitante_identificacao', solicitante.trim());
+      }
+      if (usuarioSelecionadoId) {
+        formData.append('usuario_abertura_id', usuarioSelecionadoId);
       }
       if (foto) {
         formData.append('foto', foto);
@@ -56,7 +123,7 @@ const ChamadoRapidoSetor = () => {
 
       setOsGeradaId(data.id);
       setDescricao('');
-      setFoto(null);
+      handleRemoverFoto();
     } catch (_) {
       alert('Erro de conexão com o servidor. Tente novamente.');
     } finally {
@@ -78,7 +145,9 @@ const ChamadoRapidoSetor = () => {
         <div className="bg-white max-w-md w-full rounded-3xl p-6 shadow-xl border border-rose-200 text-center space-y-3">
           <span className="text-4xl block">⚠️</span>
           <h1 className="text-base font-black text-slate-800 uppercase">QR Code Inválido</h1>
-          <p className="text-xs text-slate-500 font-medium">{erroSetor || 'Este ponto de atendimento não foi localizado.'}</p>
+          <p className="text-xs text-slate-500 font-medium">
+            {erroSetor || 'Este ponto de atendimento não foi localizado.'}
+          </p>
         </div>
       </div>
     );
@@ -153,7 +222,7 @@ const ChamadoRapidoSetor = () => {
           </div>
         </div>
 
-        {/* CORPO SIMPLES */}
+        {/* CORPO */}
         <div className="p-5 space-y-4">
           <div>
             <label className="block text-[10px] font-black text-slate-500 uppercase tracking-wider mb-1.5">
@@ -170,26 +239,77 @@ const ChamadoRapidoSetor = () => {
             />
           </div>
 
-          <div>
-            <label className="block text-[10px] font-black text-slate-400 uppercase tracking-wider mb-1">
-              Seu Nome / Ramal (Opcional)
-            </label>
-            <input
-              type="text"
-              value={solicitante}
-              onChange={(e) => setSolicitante(e.target.value)}
-              placeholder="Ex: Enf. Maria • Ramal 205"
-              className="w-full p-3 border-2 border-slate-100 focus:border-amber-500 rounded-xl text-xs font-bold text-slate-800 bg-slate-50 focus:bg-white outline-none"
-            />
+          {/* AUTOCOMPLETE HÍBRIDO (USUÁRIO CADASTRADO OU TEXTO LIVRE) */}
+          <div ref={autocompleteRef} className="relative">
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-[10px] font-black text-slate-400 uppercase tracking-wider">
+                Seu Nome / Ramal (Opcional)
+              </label>
+              {usuarioSelecionadoId && (
+                <span className="text-[9px] font-black text-emerald-600 uppercase">
+                  ✓ Cadastro vinculado
+                </span>
+              )}
+            </div>
+
+            <div className="relative">
+              <input
+                type="text"
+                autoComplete="off"
+                value={solicitante}
+                onFocus={() => setMostrarSugestoes(true)}
+                onChange={(e) => handleAlterarSolicitante(e.target.value)}
+                placeholder="Digite seu nome ou ramal (Ex: Enf. Maria • 205)"
+                className="w-full p-3 pr-8 border-2 border-slate-100 focus:border-amber-500 rounded-xl text-xs font-bold text-slate-800 bg-slate-50 focus:bg-white outline-none transition-colors"
+              />
+              {solicitante && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSolicitante('');
+                    setUsuarioSelecionadoId(null);
+                  }}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 text-xs font-black cursor-pointer"
+                  title="Limpar campo"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+
+            {/* LISTA SUSPENSA DE SUGESTÕES */}
+            {mostrarSugestoes && sugestoesFiltradas.length > 0 && (
+              <div className="absolute z-30 left-0 right-0 mt-1 bg-white border-2 border-slate-200 rounded-2xl shadow-xl max-h-48 overflow-y-auto divide-y divide-slate-100">
+                <div className="px-3 py-1.5 bg-slate-50 text-[9px] font-black text-slate-400 uppercase tracking-wider">
+                  Colaboradores cadastrados (ou continue digitando)
+                </div>
+                {sugestoesFiltradas.map((u) => (
+                  <button
+                    key={u.id}
+                    type="button"
+                    onClick={() => handleSelecionarUsuario(u)}
+                    className="w-full text-left px-3.5 py-2.5 hover:bg-amber-50 transition-colors flex items-center justify-between gap-2 cursor-pointer"
+                  >
+                    <span className="text-xs font-bold text-slate-800 truncate">
+                      {u.nome}
+                    </span>
+                    {u.ramal && (
+                      <span className="text-[10px] font-black text-amber-700 bg-amber-100 px-2 py-0.5 rounded-md shrink-0">
+                        Ramal {u.ramal}
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
-          {/* FOTO OPCIONAL */}
+          {/* FOTO OPCIONAL (CÂMERA OU GALERIA) */}
           <div>
             <input
               ref={fileInputRef}
               type="file"
               accept="image/*"
-              capture="environment"
               className="hidden"
               onChange={(e) => {
                 if (e.target.files?.[0]) setFoto(e.target.files[0]);
@@ -202,7 +322,7 @@ const ChamadoRapidoSetor = () => {
                 onClick={() => fileInputRef.current?.click()}
                 className="w-full py-2.5 px-3 bg-slate-50 hover:bg-slate-100 border-2 border-dashed border-slate-200 rounded-xl text-xs font-black text-slate-600 uppercase flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >
-                <span>📷</span> Anexar Foto (Opcional)
+                <span>📷</span> Tirar Foto ou Escolher da Galeria (Opcional)
               </button>
             ) : (
               <div className="flex items-center justify-between p-2.5 bg-amber-50 border border-amber-200 rounded-xl">
@@ -218,7 +338,7 @@ const ChamadoRapidoSetor = () => {
                 </div>
                 <button
                   type="button"
-                  onClick={() => setFoto(null)}
+                  onClick={handleRemoverFoto}
                   className="text-xs font-black text-rose-600 px-2 py-1 cursor-pointer"
                 >
                   ✕

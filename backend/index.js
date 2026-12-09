@@ -8,6 +8,15 @@ const multer = require('multer');
 const path = require('path');
 const saltRounds = 10;
 const ExcelJS = require('exceljs');
+const webpush = require('web-push');
+
+if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
+    webpush.setVapidDetails(
+        process.env.VAPID_SUBJECT || 'mailto:suporte@akaedns.com.br',
+        process.env.VAPID_PUBLIC_KEY,
+        process.env.VAPID_PRIVATE_KEY
+    );
+}
 
 const app = express();
 app.use(cors({
@@ -548,6 +557,17 @@ const enviarTelegram = async (mensagem) => {
     const token = process.env.TELEGRAM_TOKEN;
     const chat_id = process.env.TELEGRAM_CHAT_ID;
 
+    // Espelha automaticamente qualquer alerta do Telegram para os celulares ativos da manutenção
+    const textoLimpo = String(mensagem).replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+    const ehUrgente = /CRÍTICO|URGENTE|LEITO\/SALA BLOQUEADO|LEITO PARADO|RISCO IMINENTE|ATRASADA|VENCIDA/i.test(mensagem);
+
+    enviarPushEquipe({
+        titulo: ehUrgente ? '🚨 ALERTA URGENTE • SEC-H' : '🔔 SEC-H • Notificação',
+        mensagem: textoLimpo.slice(0, 180),
+        url: '/chamados',
+        urgente: ehUrgente
+    });
+
     if (!token || !chat_id) {
         console.error("❌ Telegram não configurado no .env");
         return;
@@ -555,7 +575,6 @@ const enviarTelegram = async (mensagem) => {
 
     const url = `https://api.telegram.org/bot${token}/sendMessage`;
     try {
-        // Usar HTML evita que underline (_) ou parênteses do patrimônio quebrem o envio
         await axios.post(url, { chat_id, text: mensagem, parse_mode: 'HTML' });
         console.log("✅ Notificação enviada ao Telegram");
     } catch (err) {
@@ -563,6 +582,52 @@ const enviarTelegram = async (mensagem) => {
     }
 };
 
+const enviarPushEquipe = ({ titulo, mensagem, url = '/chamados', urgente = false, tag = 'sech-alerta' }) => {
+    if (!process.env.VAPID_PUBLIC_KEY || !process.env.VAPID_PRIVATE_KEY) return;
+
+    // 1. Reativa automaticamente quem definiu folga com prazo já vencido
+    db.query(
+        "UPDATE push_subscriptions SET modo_folga = 0, folga_ate = NULL WHERE modo_folga = 1 AND folga_ate IS NOT NULL AND folga_ate <= NOW()",
+        () => {
+            // 2. Busca aparelhos ativos (fora do Modo Folga) da equipe técnica/gestão
+            const sql = `
+                SELECT ps.id, ps.endpoint, ps.p256dh, ps.auth
+                FROM push_subscriptions ps
+                INNER JOIN usuarios u ON u.id = ps.usuario_id
+                WHERE ps.modo_folga = 0
+                  AND LOWER(u.nivel) <> 'usuario'
+                  AND (u.ativo = 1 OR u.ativo IS NULL)
+            `;
+
+            db.query(sql, (err, subs) => {
+                if (err || !subs || subs.length === 0) return;
+
+                const dataPayload = JSON.stringify({
+                    titulo,
+                    mensagem,
+                    url,
+                    urgente: Boolean(urgente),
+                    tag
+                });
+
+                subs.forEach((sub) => {
+                    const pushConfig = {
+                        endpoint: sub.endpoint,
+                        keys: { p256dh: sub.p256dh, auth: sub.auth }
+                    };
+
+                    webpush.sendNotification(pushConfig, dataPayload).catch((pushErr) => {
+                        if (pushErr.statusCode === 404 || pushErr.statusCode === 410) {
+                            db.query("DELETE FROM push_subscriptions WHERE id = ?", [sub.id]);
+                        } else {
+                            console.error("❌ Erro ao enviar Web Push:", pushErr.message);
+                        }
+                    });
+                });
+            });
+        }
+    );
+};
 // -------------------------------------------------------------------------
 // ROTAS DE EQUIPAMENTOS
 // -------------------------------------------------------------------------
@@ -7919,7 +7984,7 @@ setInterval(() => {
 // 📱 PORTAL RÁPIDO VIA QR CODE DE SETOR (ABERTURA SEM LOGIN)
 // =========================================================================
 
-// 1. Consulta apenas o nome hierárquico do setor para exibir na tela do QR Code
+// 1. Consulta o nome hierárquico do setor para exibir na tela do QR Code
 app.get('/api/publico/setores/:id', (req, res) => {
     const { id } = req.params;
     const query = `
@@ -7944,17 +8009,48 @@ app.get('/api/publico/setores/:id', (req, res) => {
     });
 });
 
-// 2. Abertura simplificada de chamado via QR Code (sem exigir login)
+// 2. Lista pública enxuta de solicitantes (apenas nivel = 'usuario') para autocomplete
+app.get('/api/publico/usuarios', (req, res) => {
+    // Obs.: se na sua tabela usuarios a coluna se chamar 'telefone' em vez de 'ramal',
+    // basta ajustar 'ramal' para 'telefone AS ramal'.
+    const query = `
+        SELECT id, nome, ramal
+        FROM usuarios
+        WHERE LOWER(nivel) = 'usuario'
+        ORDER BY nome ASC
+    `;
+    db.query(query, (err, rows) => {
+        if (err) {
+            // Fallback caso a coluna 'ramal' ainda não exista na tabela usuarios
+            if (err.code === 'ER_BAD_FIELD_ERROR') {
+                return db.query(
+                    "SELECT id, nome, '' AS ramal FROM usuarios WHERE LOWER(nivel) = 'usuario' ORDER BY nome ASC",
+                    (err2, rows2) => {
+                        if (err2) return res.status(500).json({ error: err2.message });
+                        res.json(rows2 || []);
+                    }
+                );
+            }
+            return res.status(500).json({ error: err.message });
+        }
+        res.json(rows || []);
+    });
+});
+
+// 3. Abertura simplificada de chamado via QR Code (sem exigir login)
 app.post('/api/publico/chamados', upload.single('foto'), (req, res) => {
-    const { setor_id, descricao_problema, solicitante_identificacao } = req.body;
+    const { setor_id, descricao_problema, solicitante_identificacao, usuario_abertura_id } = req.body;
 
     if (!setor_id || !descricao_problema || !descricao_problema.trim()) {
         return res.status(400).json({ error: "Setor e descrição do problema são obrigatórios." });
     }
 
     const v_setor_id = Number(setor_id);
+    const v_usuario_id = usuario_abertura_id && Number(usuario_abertura_id) > 0
+        ? Number(usuario_abertura_id)
+        : null;
+
     const descLimpa = descricao_problema.trim();
-    // Gera um assunto resumido automático com os primeiros 70 caracteres para a listagem
     const tituloAuto = descLimpa.length > 70 ? `${descLimpa.slice(0, 67)}...` : descLimpa;
     const identificacao = solicitante_identificacao && solicitante_identificacao.trim()
         ? `👤 [ABERTO VIA QR CODE POR: ${solicitante_identificacao.trim()}]\n\n`
@@ -7966,10 +8062,10 @@ app.post('/api/publico/chamados', upload.single('foto'), (req, res) => {
     const query = `
         INSERT INTO chamados 
         (setor_id, equipamento_id, usuario_abertura_id, titulo, descricao_problema, prioridade, impacto_assistencial, categoria, tipo_manutencao, foto_abertura, status, data_abertura) 
-        VALUES (?, NULL, NULL, ?, ?, 'Média', 'Sem Impacto Direto', 'Manutenção', 'Corretiva', ?, 'Aberto', NOW())
+        VALUES (?, NULL, ?, ?, ?, 'Média', 'Sem Impacto Direto', 'Manutenção', 'Corretiva', ?, 'Aberto', NOW())
     `;
 
-    db.query(query, [v_setor_id, tituloAuto, relatoFinal, foto_abertura], (err, result) => {
+    db.query(query, [v_setor_id, v_usuario_id, tituloAuto, relatoFinal, foto_abertura], (err, result) => {
         if (err) {
             console.error("❌ Erro ao abrir chamado via QR Code:", err.message);
             return res.status(500).json({ error: err.message });
@@ -7991,6 +8087,110 @@ app.post('/api/publico/chamados', upload.single('foto'), (req, res) => {
         res.status(201).json({
             message: "Chamado aberto com sucesso!",
             id: novaOsId
+        });
+    });
+});
+
+
+// 1. Retorna a chave pública VAPID para o navegador registrar o Service Worker
+app.get('/api/push/vapid-public-key', (req, res) => {
+    if (!process.env.VAPID_PUBLIC_KEY) {
+        return res.status(500).json({ error: "VAPID_PUBLIC_KEY não configurada no servidor." });
+    }
+    res.json({ publicKey: process.env.VAPID_PUBLIC_KEY });
+});
+
+// 2. Salva ou atualiza a inscrição do aparelho do técnico
+app.post('/api/push/subscribe', (req, res) => {
+    const { usuario_id, subscription, dispositivo_info } = req.body;
+
+    if (!usuario_id || !subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
+        return res.status(400).json({ error: "Dados de inscrição incompletos." });
+    }
+
+    const sql = `
+        INSERT INTO push_subscriptions (usuario_id, endpoint, p256dh, auth, dispositivo_info, modo_folga, folga_ate)
+        VALUES (?, ?, ?, ?, ?, 0, NULL)
+        ON DUPLICATE KEY UPDATE
+            p256dh = VALUES(p256dh),
+            auth = VALUES(auth),
+            dispositivo_info = VALUES(dispositivo_info),
+            atualizado_em = NOW()
+    `;
+
+    db.query(
+        sql,
+        [Number(usuario_id), subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth, dispositivo_info || null],
+        (err) => {
+            if (err) return res.status(500).json({ error: err.message });
+            res.json({ message: "Aparelho inscrito para notificações!" });
+        }
+    );
+});
+
+// 3. Consulta status do aparelho atual (inscrito? em modo folga?)
+app.post('/api/push/status', (req, res) => {
+    const { usuario_id, endpoint } = req.body;
+    if (!usuario_id || !endpoint) {
+        return res.json({ inscrito: false, modo_folga: false, folga_ate: null });
+    }
+
+    // Reativa se já passou do horário programado
+    db.query(
+        "UPDATE push_subscriptions SET modo_folga = 0, folga_ate = NULL WHERE usuario_id = ? AND endpoint = ? AND modo_folga = 1 AND folga_ate IS NOT NULL AND folga_ate <= NOW()",
+        [Number(usuario_id), endpoint],
+        () => {
+            db.query(
+                "SELECT id, modo_folga, folga_ate FROM push_subscriptions WHERE usuario_id = ? AND endpoint = ? LIMIT 1",
+                [Number(usuario_id), endpoint],
+                (err, rows) => {
+                    if (err || !rows || rows.length === 0) {
+                        return res.json({ inscrito: false, modo_folga: false, folga_ate: null });
+                    }
+                    res.json({
+                        inscrito: true,
+                        modo_folga: Boolean(rows[0].modo_folga),
+                        folga_ate: rows[0].folga_ate
+                    });
+                }
+            );
+        }
+    );
+});
+
+// 4. Alterna o MODO FOLGA (pausar até reativar manualmente OU por X horas)
+app.post('/api/push/modo-folga', (req, res) => {
+    const { usuario_id, endpoint, modo_folga, horas_pausa } = req.body;
+
+    if (!usuario_id || !endpoint) {
+        return res.status(400).json({ error: "Aparelho não identificado." });
+    }
+
+    const ativarFolga = Boolean(modo_folga);
+    let folgaAteSql = "NULL";
+    const params = [ativarFolga ? 1 : 0];
+
+    if (ativarFolga && horas_pausa && Number(horas_pausa) > 0) {
+        folgaAteSql = "DATE_ADD(NOW(), INTERVAL ? HOUR)";
+        params.push(Number(horas_pausa));
+    }
+
+    params.push(Number(usuario_id), endpoint);
+
+    const sql = `
+        UPDATE push_subscriptions
+        SET modo_folga = ?, folga_ate = ${folgaAteSql}, atualizado_em = NOW()
+        WHERE usuario_id = ? AND endpoint = ?
+    `;
+
+    db.query(sql, params, (err, result) => {
+        if (err) return res.status(500).json({ error: err.message });
+        if (result.affectedRows === 0) {
+            return res.status(404).json({ error: "Ative as notificações neste aparelho primeiro." });
+        }
+        res.json({
+            message: ativarFolga ? "Modo Folga ativado! Você não receberá alertas." : "Plantão ativo! Notificações reativadas.",
+            modo_folga: ativarFolga
         });
     });
 });

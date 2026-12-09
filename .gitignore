@@ -6,3 +6,10 @@ enviar.sh
 
 # Ignorar todos os uploads do sistema
 uploads/
+
+# Backups locais, uploads e variáveis sensíveis
+backups/
+*.tar.gz
+*.sql
+backend/.env
+backend/uploads/

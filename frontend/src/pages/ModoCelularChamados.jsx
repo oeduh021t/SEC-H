@@ -14,8 +14,17 @@ import {
   FiArrowLeft,
   FiSearch,
   FiTool,
-  FiPlus
+  FiPlus,
+  FiBell,
+  FiBellOff
 } from 'react-icons/fi';
+import {
+  suportePushDisponivel,
+  ativarPushNoAparelho,
+  consultarStatusPush,
+  alterarModoFolga,
+  tocarAlarmeSonoro
+} from '../utils/pushNotificacoes';
 
 const ModoCelularChamados = () => {
   const navigate = useNavigate();
@@ -36,6 +45,14 @@ const ModoCelularChamados = () => {
   const [alertaPlanejadaAtivo, setAlertaPlanejadaAtivo] = useState(null);
   const alertasPlanejadosIgnoradosRef = useRef(new Set());
 
+  // Web Push & Modo Folga
+  const [pushSuportado] = useState(() => suportePushDisponivel());
+  const [pushInscrito, setPushInscrito] = useState(false);
+  const [modoFolga, setModoFolga] = useState(false);
+  const [folgaAte, setFolgaAte] = useState(null);
+  const [carregandoPush, setCarregandoPush] = useState(false);
+  const [menuFolgaAberto, setMenuFolgaAberto] = useState(false);
+
   // Usuário Logado
   const obterUsuarioLogado = () => {
     try {
@@ -54,7 +71,7 @@ const ModoCelularChamados = () => {
 
   const usuarioLogado = useRef(obterUsuarioLogado()).current;
 
-  // Modo Plantão / Fim de Semana
+  // Modo Plantão / Fim de Semana (filtro 48h)
   const [modoPlantao, setModoPlantao] = useState(() => {
     return localStorage.getItem('painel_modo_plantao') === 'true';
   });
@@ -80,6 +97,56 @@ const ModoCelularChamados = () => {
   const audioContextRef = useRef(null);
 
   const API_URL = '/api';
+
+  // Sincroniza status do Web Push & Modo Folga deste aparelho ao abrir
+  useEffect(() => {
+    if (!pushSuportado || !usuarioLogado.id) return;
+    consultarStatusPush(usuarioLogado.id).then((st) => {
+      setPushInscrito(Boolean(st.inscrito));
+      setModoFolga(Boolean(st.modo_folga));
+      setFolgaAte(st.folga_ate || null);
+    });
+  }, [pushSuportado, usuarioLogado.id]);
+
+  // Ativar notificações Push neste celular
+  const handleAtivarPush = async () => {
+    if (!usuarioLogado.id) {
+      alert('Faça login novamente para vincular este aparelho ao seu usuário.');
+      return;
+    }
+    setCarregandoPush(true);
+    try {
+      await ativarPushNoAparelho(usuarioLogado.id);
+      setPushInscrito(true);
+      setModoFolga(false);
+      setFolgaAte(null);
+      manterAudioVivo();
+      tocarAlarmeSonoro(false);
+      falarTexto('Alertas ativados neste celular.');
+    } catch (err) {
+      alert(err.message || 'Não foi possível ativar as notificações.');
+    } finally {
+      setCarregandoPush(false);
+    }
+  };
+
+  // Alternar Modo Folga (pausar notificações neste aparelho)
+  const handleAlterarFolga = async (ativar, horasPausa = null) => {
+    if (!usuarioLogado.id) return;
+    setCarregandoPush(true);
+    try {
+      await alterarModoFolga(usuarioLogado.id, ativar, horasPausa);
+      const st = await consultarStatusPush(usuarioLogado.id);
+      setModoFolga(Boolean(st.modo_folga));
+      setFolgaAte(st.folga_ate || null);
+      setMenuFolgaAberto(false);
+      falarTexto(ativar ? 'Modo folga ativado.' : 'Plantão reativado.');
+    } catch (err) {
+      alert(err.message || 'Erro ao alterar Modo Folga.');
+    } finally {
+      setCarregandoPush(false);
+    }
+  };
 
   // Manter tela ligada enquanto o técnico estiver em ronda
   useEffect(() => {
@@ -154,22 +221,9 @@ const ModoCelularChamados = () => {
     falarTexto(`${avisoCritico} Chamado no setor ${setor}. Problema: ${titulo}. ${equip} ${desc}`);
   }, [obterSetorCompleto, setores, falarTexto]);
 
-  const tocarBipe = useCallback(() => {
-    try {
-      manterAudioVivo();
-      const audioCtx = audioContextRef.current;
-      if (!audioCtx) return;
-      const osc = audioCtx.createOscillator();
-      const gain = audioCtx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(880, audioCtx.currentTime);
-      gain.gain.setValueAtTime(0.3, audioCtx.currentTime);
-      gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.3);
-      osc.connect(gain);
-      gain.connect(audioCtx.destination);
-      osc.start();
-      osc.stop(audioCtx.currentTime + 0.3);
-    } catch (_) {}
+  const tocarBipe = useCallback((urgente = false) => {
+    manterAudioVivo();
+    tocarAlarmeSonoro(urgente);
   }, [manterAudioVivo]);
 
   // Reconhecimento de Voz (Ditar Parecer)
@@ -393,7 +447,7 @@ const ModoCelularChamados = () => {
     const novoStatus = !modoPlantao;
     setModoPlantao(novoStatus);
     localStorage.setItem('painel_modo_plantao', String(novoStatus));
-    falarTexto(novoStatus ? "Modo plantão ativado." : "Modo plantão desativado.");
+    falarTexto(novoStatus ? "Filtro 48 horas ativado." : "Mostrando todos os chamados.");
   };
 
   const ehChamadoDoPlantao = (dataAberturaStr) => {
@@ -445,8 +499,8 @@ const ModoCelularChamados = () => {
 
       if (deveDisparar) {
         setAlertaPlanejadaAtivo(plan);
-        if (audioHabilitado) {
-          tocarBipe();
+        if (audioHabilitado && !modoFolga) {
+          tocarBipe(false);
           setTimeout(() => {
             falarTexto(`Aviso de manutenção planejada para o setor ${plan.setor_nome || 'Geral'}.`);
           }, 600);
@@ -454,7 +508,7 @@ const ModoCelularChamados = () => {
         break;
       }
     }
-  }, [audioHabilitado, falarTexto, tocarBipe]);
+  }, [audioHabilitado, modoFolga, falarTexto, tocarBipe]);
 
   const buscarDados = useCallback(async () => {
     try {
@@ -485,12 +539,13 @@ const ModoCelularChamados = () => {
         return ehChamadoDoPlantao(c.data_abertura);
       });
 
-      if (!primeiraCargaRef.current && audioHabilitado) {
+      if (!primeiraCargaRef.current && audioHabilitado && !modoFolga) {
         abertosValidos.forEach(c => {
           if (!controleAlertasRef.current.has(c.id)) {
             controleAlertasRef.current.set(c.id, agoraMs);
-            tocarBipe();
-            setTimeout(() => narrarChamado(c), 600);
+            const ehCritico = ['Leito/Sala Bloqueado', 'Risco Iminente à Vida'].includes(c.impacto_assistencial);
+            tocarBipe(ehCritico);
+            setTimeout(() => narrarChamado(c), ehCritico ? 2100 : 700);
           }
         });
       } else if (primeiraCargaRef.current) {
@@ -504,7 +559,26 @@ const ModoCelularChamados = () => {
     } finally {
       setLoading(false);
     }
-  }, [audioHabilitado, modoPlantao, usuarioLogado.nivel, checarAlertaCincoMinutos, tocarBipe, narrarChamado]);
+  }, [audioHabilitado, modoFolga, modoPlantao, usuarioLogado.nivel, checarAlertaCincoMinutos, tocarBipe, narrarChamado]);
+
+  // Escuta Push instantâneo vindo do Service Worker enquanto o app está aberto
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return;
+    const handleSwMessage = (event) => {
+      if (event.data?.tipo === 'NOVO_PUSH_SECH') {
+        const payload = event.data.payload || {};
+        if (!modoFolga) {
+          tocarBipe(Boolean(payload.urgente));
+          if (audioHabilitado && payload.mensagem) {
+            setTimeout(() => falarTexto(payload.mensagem), payload.urgente ? 2100 : 700);
+          }
+        }
+        buscarDados();
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+  }, [modoFolga, audioHabilitado, tocarBipe, falarTexto, buscarDados]);
 
   useEffect(() => {
     buscarDados();
@@ -605,9 +679,9 @@ const ModoCelularChamados = () => {
                   ? 'bg-amber-500 text-slate-950 border-amber-300'
                   : 'bg-slate-800 text-slate-300 border-slate-700'
               }`}
-              title="Filtrar últimas 48h (Plantão)"
+              title="Filtrar últimas 48h"
             >
-              {modoPlantao ? '🚨 48h' : '🌙 Plantão'}
+              {modoPlantao ? '🚨 48h' : '⏱️ 48h'}
             </button>
 
             <button
@@ -617,7 +691,7 @@ const ModoCelularChamados = () => {
                 setAudioHabilitado(novo);
                 if (novo) {
                   manterAudioVivo();
-                  tocarBipe();
+                  tocarBipe(false);
                   falarTexto("Avisos por voz ativados.");
                 } else if ('speechSynthesis' in window) {
                   window.speechSynthesis.cancel();
@@ -634,6 +708,108 @@ const ModoCelularChamados = () => {
             </button>
           </div>
         </div>
+
+        {/* BARRA DE NOTIFICAÇÃO PUSH NO CELULAR & MODO FOLGA */}
+        {pushSuportado && (
+          <div className="mt-2.5 pt-2.5 border-t border-slate-800/90">
+            {!pushInscrito ? (
+              <button
+                type="button"
+                disabled={carregandoPush}
+                onClick={handleAtivarPush}
+                className="w-full py-2.5 px-3 bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white rounded-xl font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 shadow-md shadow-emerald-950/60 cursor-pointer disabled:opacity-50"
+              >
+                <FiBell className="w-4 h-4 animate-bounce" />
+                <span>{carregandoPush ? 'Ativando neste celular...' : 'Ativar Alertas de Chamados neste Celular'}</span>
+              </button>
+            ) : (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2 bg-slate-950/90 border border-slate-800 px-3 py-2 rounded-xl">
+                  <div className="flex items-center gap-2 min-w-0">
+                    {modoFolga ? (
+                      <FiBellOff className="w-4 h-4 text-rose-400 shrink-0" />
+                    ) : (
+                      <FiBell className="w-4 h-4 text-emerald-400 shrink-0" />
+                    )}
+                    <div className="min-w-0">
+                      <span className={`text-[11px] font-black uppercase block truncate ${modoFolga ? 'text-rose-400' : 'text-emerald-400'}`}>
+                        {modoFolga ? '🏖️ Modo Folga Ativo (Alertas Pausados)' : '🔔 Plantão Ativo (Recebendo Alertas)'}
+                      </span>
+                      {modoFolga && folgaAte && (
+                        <span className="text-[9px] text-slate-400 font-bold block">
+                          Volta auto: {new Date(folgaAte).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => tocarBipe(true)}
+                      className="px-2 py-1.5 bg-slate-800 hover:bg-slate-700 text-amber-300 rounded-lg text-[10px] font-black uppercase cursor-pointer"
+                      title="Testar toque de sirene alta"
+                    >
+                      🔊 Som
+                    </button>
+
+                    {modoFolga ? (
+                      <button
+                        type="button"
+                        disabled={carregandoPush}
+                        onClick={() => handleAlterarFolga(false)}
+                        className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[10px] font-black uppercase cursor-pointer"
+                      >
+                        Voltar Plantão
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={carregandoPush}
+                        onClick={() => setMenuFolgaAberto(!menuFolgaAberto)}
+                        className="px-2.5 py-1.5 bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/40 rounded-lg text-[10px] font-black uppercase cursor-pointer"
+                      >
+                        🏖️ Modo Folga
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* OPÇÕES RÁPIDAS DE PAUSA DO MODO FOLGA */}
+                {menuFolgaAberto && !modoFolga && (
+                  <div className="bg-slate-950 border border-rose-500/40 rounded-xl p-2.5 space-y-2">
+                    <span className="text-[10px] font-black uppercase text-rose-300 block">
+                      Pausar notificações neste celular por:
+                    </span>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleAlterarFolga(true, 12)}
+                        className="py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-lg text-[10px] font-black uppercase cursor-pointer"
+                      >
+                        12 Horas
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleAlterarFolga(true, 24)}
+                        className="py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-lg text-[10px] font-black uppercase cursor-pointer"
+                      >
+                        24 Horas
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleAlterarFolga(true, null)}
+                        className="py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-[10px] font-black uppercase cursor-pointer"
+                      >
+                        Até eu voltar
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* BARRA DE BUSCA EXPANSÍVEL */}
         {mostrarBusca && (

@@ -1,0 +1,19 @@
+{
+  "short_name": "SEC-H",
+  "name": "SEC-H • Engenharia Clínica & Manutenção",
+  "description": "Gestão de Chamados e Plantão Hospitalar",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "type": "image/svg+xml",
+      "sizes": "any",
+      "purpose": "any maskable"
+    }
+  ],
+  "start_url": "/chamados/celular",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "theme_color": "#0f172a",
+  "background_color": "#020617"
+}
