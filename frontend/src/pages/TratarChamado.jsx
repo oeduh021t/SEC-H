@@ -228,10 +228,16 @@ export function TratarChamado() {
             Number(resChamado.valor_servico_externo) > 0
         );
 
+        const tipoInicial = possuiServicoExterno ? "Externo" : "Interno";
         const valorServicoInicial = Number(resChamado.custo_servico || resChamado.valor_servico_externo || 0);
+        const tecnicoPadrao = resChamado.tecnico_id
+          ? String(resChamado.tecnico_id)
+          : usuarioLogado?.id
+          ? String(usuarioLogado.id)
+          : "";
 
         if (rascunho && resChamado.status !== "Concluído") {
-          setTipoAtendimento(rascunho.tipoAtendimento || (possuiServicoExterno ? "Externo" : "Interno"));
+          setTipoAtendimento(rascunho.tipoAtendimento || tipoInicial);
           setStatus(rascunho.status || resChamado.status || "Em Atendimento");
           setFornecedorId(rascunho.fornecedorId || resChamado.fornecedor_id || "");
           setNfReferencia(rascunho.nfReferencia || resChamado.nf_referencia || "");
@@ -242,18 +248,18 @@ export function TratarChamado() {
               : valorServicoInicial
           );
           setDescricaoSolucao(rascunho.descricaoSolucao !== undefined ? rascunho.descricaoSolucao : resChamado.descricao_solucao || "");
-          setTecnicoId(rascunho.tecnicoId || resChamado.tecnico_id || "");
+          setTecnicoId(rascunho.tecnicoId ? String(rascunho.tecnicoId) : tecnicoPadrao);
           if (rascunho.descricaoSolucao && rascunho.descricaoSolucao.trim() !== "") {
             setTemRascunhoRecuperado(true);
           }
         } else {
-          setTipoAtendimento(possuiServicoExterno ? "Externo" : resChamado.tipo_atendimento || "Interno");
+          setTipoAtendimento(tipoInicial);
           setStatus(resChamado.status || "Em Atendimento");
           setFornecedorId(resChamado.fornecedor_id || "");
           setNfReferencia(resChamado.nf_referencia || "");
           setCustoServico(valorServicoInicial);
           setDescricaoSolucao(resChamado.descricao_solucao || "");
-          setTecnicoId(resChamado.tecnico_id || "");
+          setTecnicoId(tecnicoPadrao);
         }
 
         if (resChamado.equipamento_id && isGestao) {
@@ -277,7 +283,7 @@ export function TratarChamado() {
     localStorage.removeItem(CHAVE_RASCUNHO);
     setDescricaoSolucao(chamado?.descricao_solucao || "");
     setStatus(chamado?.status || "Em Atendimento");
-    setTipoAtendimento(chamado?.tipo_atendimento || "Interno");
+    setTipoAtendimento(chamado?.tipo_atendimento === "Externo" ? "Externo" : "Interno");
     setCustoServico(Number(chamado?.custo_servico || chamado?.valor_servico_externo || 0));
     setSetorDestinoReservaId("");
     setTemRascunhoRecuperado(false);
@@ -1508,25 +1514,25 @@ export function TratarChamado() {
                 </select>
               </div>
 
-              {tipoAtendimento === "Interno" && (
-                <div>
-                  <label className="text-[10px] font-black text-slate-400 uppercase mb-1 block">Técnico Designado</label>
-                  <select
-                    disabled={isConcluido}
-                    required={tipoAtendimento === "Interno"}
-                    className="w-full p-2.5 border-2 border-slate-100 bg-slate-50 rounded-xl text-xs font-bold outline-none focus:border-blue-500"
-                    value={tecnicoId}
-                    onChange={(e) => setTecnicoId(e.target.value)}
-                  >
-                    <option value="">Selecione o técnico...</option>
-                    {tecnicos.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.nome}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
+              <div>
+                <label className="text-[10px] font-black text-slate-400 uppercase mb-1 block">
+                  {tipoAtendimento === "Externo" ? "Técnico Interno Acompanhante" : "Técnico Designado"}
+                </label>
+                <select
+                  disabled={isConcluido}
+                  required={tipoAtendimento === "Interno"}
+                  className="w-full p-2.5 border-2 border-slate-100 bg-slate-50 rounded-xl text-xs font-bold outline-none focus:border-blue-500"
+                  value={String(tecnicoId || "")}
+                  onChange={(e) => setTecnicoId(e.target.value)}
+                >
+                  <option value="">Selecione o técnico...</option>
+                  {tecnicos.map((t) => (
+                    <option key={t.id} value={String(t.id)}>
+                      {t.nome}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
             {/* 📍 SELETOR DINÂMICO DE SETOR RESERVA (QUANDO CONCLUIR CHAMADO COM ATIVO EM MANUTENÇÃO EXTERNA) */}

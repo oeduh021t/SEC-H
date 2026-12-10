@@ -2229,6 +2229,20 @@ app.patch('/api/usuarios/:id/reativar', permitirApenas(['admin']), (req, res) =>
     });
 });
 
+app.get('/api/tecnicos', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
+    const query = `
+        SELECT id, nome 
+        FROM usuarios 
+        WHERE nivel IN ('tecnico', 'admin', 'coordenador') 
+          AND (ativo = 1 OR ativo IS NULL)
+        ORDER BY nome ASC
+    `;
+    db.query(query, (err, result) => {
+        if (err) return res.status(500).json({ error: err.message });
+        res.json(result || []);
+    });
+});
+
 // =========================================================================
 // MÓDULO COMPLETO DE EPIs (NR-6) — CATÁLOGO, ENTREGAS, ESTOQUE E HISTÓRICO
 // =========================================================================
@@ -3512,6 +3526,80 @@ app.post('/api/estoque', permitirApenas(['admin', 'coordenador']), (req, res) =>
                     conn.release();
                     res.status(201).json({ message: "Item e histórico registrados com sucesso!", id: novoItemId });
                 });
+            });
+        });
+    });
+});
+
+// 1. AJUSTE / BAIXA AVULSA DE INVENTÁRIO (PERDA, QUEBRA OU BALANÇO)
+app.post('/api/estoque/:id/ajuste-inventario', permitirApenas(['admin', 'coordenador']), (req, res) => {
+    const { id } = req.params;
+    const { nova_quantidade, motivo } = req.body;
+
+    const qtdNova = Number(nova_quantidade);
+    if (isNaN(qtdNova) || qtdNova < 0) {
+        return res.status(400).json({ error: "Informe uma quantidade física válida (maior ou igual a zero)." });
+    }
+
+    db.beginTransaction((err, conn) => {
+        if (err) return res.status(500).json({ error: err.message });
+
+        conn.query("SELECT nome, quantidade, valor_unitario FROM itens_estoque WHERE id = ? FOR UPDATE", [id], (errSel, rows) => {
+            if (errSel || rows.length === 0) {
+                return conn.rollback(() => { conn.release(); res.status(404).json({ error: "Item não encontrado." }); });
+            }
+
+            const atual = Number(rows[0].quantidade);
+            const diferenca = qtdNova - atual;
+
+            if (diferenca === 0) {
+                conn.release();
+                return res.json({ message: "Nenhuma alteração de saldo necessária." });
+            }
+
+            conn.query("UPDATE itens_estoque SET quantidade = ?, data_atualizacao = NOW() WHERE id = ?", [qtdNova, id], (errUp) => {
+                if (errUp) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUp.message }); });
+
+                const obsAjuste = `[AJUSTE INVENTÁRIO: ${atual} -> ${qtdNova} un.] ${motivo || 'Acerto de contagem física'}`;
+                const sqlHist = `
+                    INSERT INTO itens_estoque_entradas (item_id, quantidade, valor_unitario, num_nota, data_entrada)
+                    VALUES (?, ?, ?, ?, NOW())
+                `;
+                conn.query(sqlHist, [id, diferenca, rows[0].valor_unitario || 0, obsAjuste.slice(0, 100)], (errHist) => {
+                    if (errHist) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errHist.message }); });
+
+                    conn.commit((errCommit) => {
+                        if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
+                        conn.release();
+                        res.json({ message: `Saldo ajustado de ${atual} para ${qtdNova} un.!` });
+                    });
+                });
+            });
+        });
+    });
+});
+
+// 2. EXCLUIR ITEM DE ESTOQUE (APENAS SE NÃO TIVER MOVIMENTAÇÕES)
+app.delete('/api/estoque/:id', permitirApenas(['admin', 'coordenador']), (req, res) => {
+    const { id } = req.params;
+
+    const sqlCheck = `
+        SELECT 
+            (SELECT COUNT(*) FROM chamados_itens WHERE item_id = ?) AS usos_os,
+            (SELECT COUNT(*) FROM itens_estoque_entradas WHERE item_id = ?) AS entradas
+    `;
+    db.query(sqlCheck, [id, id], (err, rows) => {
+        if (err) return res.status(500).json({ error: err.message });
+
+        const totalMovs = (rows[0]?.usos_os || 0) + (rows[0]?.entradas || 0);
+        if (totalMovs > 1) {
+            return res.status(400).json({ error: "Este insumo já possui histórico de entradas ou uso em OS e não pode ser excluído." });
+        }
+
+        db.query("DELETE FROM itens_estoque_entradas WHERE item_id = ?", [id], () => {
+            db.query("DELETE FROM itens_estoque WHERE id = ?", [id], (errDel) => {
+                if (errDel) return res.status(500).json({ error: errDel.message });
+                res.json({ message: "Insumo removido do cadastro!" });
             });
         });
     });
