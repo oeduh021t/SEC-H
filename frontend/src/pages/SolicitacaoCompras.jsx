@@ -8,6 +8,7 @@ const SolicitacaoCompras = () => {
   const [notasFiscais, setNotasFiscais] = useState([]); 
   const [catalogoInsumos, setCatalogoInsumos] = useState([]);
   const [orcamentosExternos, setOrcamentosExternos] = useState([]);
+  const [formasPagamento, setFormasPagamento] = useState([]);
   const [loading, setLoading] = useState(true);
   const [exportando, setExportando] = useState(false);
 
@@ -20,6 +21,19 @@ const SolicitacaoCompras = () => {
   // Paginação
   const [paginaAtual, setPaginaAtual] = useState(1);
   const itensPorPagina = 10;
+
+  // Seleção em Lote (Check de Comprado no Cartão)
+  const [selecionadosLote, setSelecionadosLote] = useState([]);
+  const [modalLoteAberto, setModalLoteAberto] = useState(false);
+  const [salvandoLote, setSalvandoLote] = useState(false);
+  const [dadosLote, setDadosLote] = useState({
+    forma_pagamento_id: '',
+    data_compra: new Date().toISOString().split('T')[0],
+    parcelas: 1,
+    fornecedor_lote: '',
+    observacao_lote: '',
+    valores_reais: {} // { [solicitacao_id]: '123.45' }
+  });
 
   // Modal de Nova / Editar Solicitação
   const [modalNova, setModalNova] = useState(false);
@@ -34,7 +48,7 @@ const SolicitacaoCompras = () => {
   const [arquivosCotacao, setArquivosCotacao] = useState([]);
   const [anexosExistentes, setAnexosExistentes] = useState([]);
 
-  // Modal de Baixa / Fechamento de Compra
+  // Modal de Baixa / Fechamento Individual
   const [modalBaixaAberta, setModalBaixaAberta] = useState(false);
   const [dadosBaixa, setDadosBaixa] = useState({
     id: null,
@@ -81,28 +95,38 @@ const SolicitacaoCompras = () => {
     return caminho.join(' > ');
   };
 
+  // Resolve destino físico priorizando: Setor da SC -> Setor do Ativo -> Setor Geral
   const obterNomeSetorSolicitacao = (sol) => {
-    if (!sol) return 'Setor Geral';
+    if (!sol) return 'Almoxarifado / Geral';
     if (sol.setor_completo) return sol.setor_completo;
     if (sol.setor_pai_nome) return `${sol.setor_pai_nome} > ${sol.setor_nome}`;
     if (sol.setor_id) {
       const encontrado = setores.find(st => Number(st.id) === Number(sol.setor_id));
       if (encontrado) return formatarSetorHierarquico(encontrado);
     }
-    return sol.setor_nome || 'Setor Geral';
+    if (sol.equipamento_id) {
+      const eq = equipamentos.find(e => Number(e.id) === Number(sol.equipamento_id));
+      const eqSetorId = eq?.setor_id || eq?.id_setor;
+      if (eqSetorId) {
+        const setorEq = setores.find(st => Number(st.id) === Number(eqSetorId));
+        if (setorEq) return formatarSetorHierarquico(setorEq);
+      }
+    }
+    return sol.setor_nome || 'Almoxarifado / Geral';
   };
 
   const carregarDados = async () => {
     try {
       const headers = { 'x-usuario-nivel': obterUsuario()?.nivel || '' };
-      const [resSol, resSet, resEq, resForn, resNf, resIns, resOrc] = await Promise.all([
+      const [resSol, resSet, resEq, resForn, resNf, resIns, resOrc, resFp] = await Promise.all([
         fetch(`${API_URL}/solicitacoes-compra`, { headers }).then(r => r.json()),
         fetch(`${API_URL}/setores`, { headers }).then(r => r.json()),
         fetch(`${API_URL}/equipamentos`, { headers }).then(r => r.json()),
         fetch(`${API_URL}/fornecedores`, { headers }).then(r => r.json()),
         fetch(`${API_URL}/notas-fiscais`, { headers }).then(r => r.json()),
         fetch(`${API_URL}/itens-estoque`, { headers }).then(r => r.json()).catch(() => []),
-        fetch(`${API_URL}/orcamentos-externos`, { headers }).then(r => r.json()).catch(() => [])
+        fetch(`${API_URL}/orcamentos-externos`, { headers }).then(r => r.json()).catch(() => []),
+        fetch(`${API_URL}/formas-pagamento`, { headers }).then(r => r.json()).catch(() => [])
       ]);
 
       setSolicitacoes(Array.isArray(resSol) ? resSol : []);
@@ -112,6 +136,7 @@ const SolicitacaoCompras = () => {
       setNotasFiscais(Array.isArray(resNf) ? resNf : []);
       setCatalogoInsumos(Array.isArray(resIns) ? resIns : []);
       setOrcamentosExternos(Array.isArray(resOrc) ? resOrc : []);
+      setFormasPagamento(Array.isArray(resFp) ? resFp : []);
     } catch (err) {
       console.error("Erro ao carregar dados:", err);
     } finally {
@@ -120,6 +145,89 @@ const SolicitacaoCompras = () => {
   };
 
   useEffect(() => { carregarDados(); }, []);
+
+  // =========================================================================
+  // HANDLERS DE SELEÇÃO E FECHAMENTO EM LOTE NO CARTÃO
+  // =========================================================================
+  const toggleSelecionarLote = (id) => {
+    setSelecionadosLote(prev =>
+      prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]
+    );
+  };
+
+  const abrirModalFecharLote = () => {
+    const escolhidas = solicitacoes.filter(s => selecionadosLote.includes(s.id));
+    if (escolhidas.length === 0) return;
+
+    const valoresIniciais = {};
+    escolhidas.forEach(s => {
+      const base = Number(s.valor_real || 0) > 0
+        ? Number(s.valor_real)
+        : Number(s.valor_total_calculado || 0);
+      valoresIniciais[s.id] = base > 0 ? base.toFixed(2) : '';
+    });
+
+    const primeiroForn = escolhidas.find(s => s.fornecedor_nome)?.fornecedor_nome || '';
+    const cartaoPadrao = formasPagamento.find(f => f.tipo === 'Cartão de Crédito') || formasPagamento[0];
+
+    setDadosLote({
+      forma_pagamento_id: cartaoPadrao ? String(cartaoPadrao.id) : '',
+      data_compra: new Date().toISOString().split('T')[0],
+      parcelas: 1,
+      fornecedor_lote: primeiroForn,
+      observacao_lote: '',
+      valores_reais: valoresIniciais
+    });
+    setModalLoteAberto(true);
+  };
+
+  const handleConfirmarFechamentoLote = async (e) => {
+    e.preventDefault();
+    if (!dadosLote.forma_pagamento_id) {
+      alert("Selecione o cartão ou meio de pagamento utilizado.");
+      return;
+    }
+
+    const itens_lote = selecionadosLote.map(id => ({
+      solicitacao_id: id,
+      valor_real: Number(String(dadosLote.valores_reais[id] || 0).replace(',', '.'))
+    }));
+
+    setSalvandoLote(true);
+    try {
+      const user = obterUsuario();
+      const res = await fetch(`${API_URL}/solicitacoes-compra/fechar-lote`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-usuario-nivel': user?.nivel || ''
+        },
+        body: JSON.stringify({
+          forma_pagamento_id: dadosLote.forma_pagamento_id,
+          data_compra: dadosLote.data_compra,
+          parcelas: Number(dadosLote.parcelas) || 1,
+          fornecedor_lote: dadosLote.fornecedor_lote,
+          observacao_lote: dadosLote.observacao_lote,
+          itens_lote
+        })
+      });
+
+      const data = await res.json();
+      if (res.ok) {
+        alert(data.message || `Lote ${data.lote_codigo} fechado com sucesso! 💳✅`);
+        setModalLoteAberto(false);
+        setSelecionadosLote([]);
+        carregarDados();
+      } else {
+        alert(`Erro: ${data.error || 'Falha ao fechar lote.'}`);
+      }
+    } catch (err) {
+      console.error(err);
+      alert("Erro de comunicação com o servidor ao fechar lote.");
+    } finally {
+      setSalvandoLote(false);
+    }
+  };
 
   const carregarAnexosSolicitacao = async (solId) => {
     try {
@@ -404,6 +512,7 @@ const SolicitacaoCompras = () => {
 
       if (res.ok) {
         alert("Solicitação removida com sucesso.");
+        setSelecionadosLote(prev => prev.filter(item => item !== id));
         carregarDados();
       } else {
         const err = await res.json();
@@ -524,6 +633,7 @@ const SolicitacaoCompras = () => {
       (s.equipamento_nome && s.equipamento_nome.toLowerCase().includes(t)) ||
       (s.motivo && s.motivo.toLowerCase().includes(t)) ||
       (s.nota_fiscal_numero && s.nota_fiscal_numero.toLowerCase().includes(t)) ||
+      (s.lote_compra_codigo && s.lote_compra_codigo.toLowerCase().includes(t)) ||
       String(s.id).includes(t)
     );
     const bateStatus = filtroStatus === 'Todos' || s.status === filtroStatus;
@@ -545,6 +655,20 @@ const SolicitacaoCompras = () => {
   const totalPaginas = Math.ceil(solicitacoesFiltradas.length / itensPorPagina) || 1;
   const indexInicio = (paginaAtual - 1) * itensPorPagina;
   const solicitacoesPaginadas = solicitacoesFiltradas.slice(indexInicio, indexInicio + itensPorPagina);
+
+  // Totais dinâmicos do Lote Selecionado
+  const solicitacoesDoLote = solicitacoes.filter(s => selecionadosLote.includes(s.id));
+  const totalEstimadoSelecionado = solicitacoesDoLote.reduce((acc, s) => {
+    const v = Number(s.valor_real || 0) > 0 ? Number(s.valor_real) : Number(s.valor_total_calculado || 0);
+    return acc + v;
+  }, 0);
+
+  const totalModalLote = solicitacoesDoLote.reduce((acc, s) => {
+    const val = Number(String(dadosLote.valores_reais[s.id] || 0).replace(',', '.'));
+    return acc + (isNaN(val) ? 0 : val);
+  }, 0);
+
+  const cartaoSelecionadoObj = formasPagamento.find(f => String(f.id) === String(dadosLote.forma_pagamento_id));
 
   // Equipamentos filtrados pelo setor selecionado no modal
   const equipamentosDoSetor = setorId
@@ -595,7 +719,7 @@ const SolicitacaoCompras = () => {
         <div className="flex flex-wrap items-center gap-3">
           <input
             type="text"
-            placeholder="🔍 Buscar solicitação, setor, fornecedor, ativo ou NF..."
+            placeholder="🔍 Buscar solicitação, lote, setor, fornecedor ou NF..."
             className="p-3 border-2 border-slate-100 rounded-2xl text-xs font-bold outline-none bg-slate-50 w-full sm:w-80 focus:border-blue-500 focus:bg-white transition-all text-slate-800"
             value={busca}
             onChange={e => { setBusca(e.target.value); setPaginaAtual(1); }}
@@ -654,6 +778,40 @@ const SolicitacaoCompras = () => {
         </div>
       </div>
 
+      {/* BARRA DE AÇÃO DE LOTE DE COMPRA NO CARTÃO */}
+      {selecionadosLote.length > 0 && (
+        <div className="mb-4 p-4 bg-indigo-900 text-white rounded-2xl shadow-lg flex flex-col sm:flex-row justify-between items-center gap-3 print:hidden">
+          <div className="flex items-center gap-3">
+            <span className="bg-indigo-700 px-3 py-1 rounded-xl font-black text-xs">
+              {selecionadosLote.length} selecionada(s)
+            </span>
+            <span className="text-xs font-bold text-indigo-100">
+              Total estimado do lote:{' '}
+              <strong className="text-white font-mono text-sm">
+                R$ {totalEstimadoSelecionado.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              </strong>
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSelecionadosLote([])}
+              className="px-3 py-2 bg-indigo-800 hover:bg-indigo-700 text-indigo-200 rounded-xl text-xs font-black uppercase cursor-pointer"
+            >
+              Limpar Seleção
+            </button>
+            <button
+              type="button"
+              onClick={abrirModalFecharLote}
+              className="px-5 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-xl text-xs font-black uppercase shadow-md transition-all cursor-pointer"
+            >
+              💳 Fechar Lote de Compra no Cartão
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* FILTROS RÁPIDOS POR STATUS E POR SETOR */}
       <div className="flex flex-col lg:flex-row justify-between gap-3 mb-4 items-start lg:items-center print:hidden">
         <div className="flex flex-wrap gap-2 items-center">
@@ -692,6 +850,26 @@ const SolicitacaoCompras = () => {
           <table className="w-full text-left border-collapse">
             <thead className="bg-slate-50/80 text-[10px] font-black text-slate-400 uppercase tracking-widest border-b border-slate-100">
               <tr>
+                <th className="p-4 w-10 text-center">
+                  <input
+                    type="checkbox"
+                    title="Marcar todas desta página para lote"
+                    checked={
+                      solicitacoesPaginadas.length > 0 &&
+                      solicitacoesPaginadas.every(s => selecionadosLote.includes(s.id))
+                    }
+                    onChange={(e) => {
+                      if (e.target.checked) {
+                        const novosIds = new Set([...selecionadosLote, ...solicitacoesPaginadas.map(s => s.id)]);
+                        setSelecionadosLote(Array.from(novosIds));
+                      } else {
+                        const idsPagina = new Set(solicitacoesPaginadas.map(s => s.id));
+                        setSelecionadosLote(selecionadosLote.filter(id => !idsPagina.has(id)));
+                      }
+                    }}
+                    className="w-4 h-4 rounded accent-indigo-600 cursor-pointer"
+                  />
+                </th>
                 <th className="p-5">Nº / Data</th>
                 <th className="p-5">Solicitante / Setor</th>
                 <th className="p-5">Fornecedor / NF & Boletos</th>
@@ -702,321 +880,346 @@ const SolicitacaoCompras = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-xs">
-              {solicitacoesPaginadas.map(s => (
-                <Fragment key={s.id}>
-                  <tr className={`hover:bg-slate-50/60 transition-colors ${itemExpandidoId === s.id ? 'bg-blue-50/30' : ''}`}>
-                    <td className="p-5">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="font-mono font-black text-blue-600 bg-blue-50 px-2.5 py-1 rounded-xl">#{s.id}</span>
-                        {s.chamado_id && (
-                          <span className="text-[10px] font-black text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-lg" title="Gerado a partir de Ordem de Serviço">
-                            OS #{s.chamado_id}
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-[10px] text-slate-400 font-bold mt-1.5">
-                        {new Date(s.data_solicitacao).toLocaleDateString('pt-BR')}
-                      </div>
-                    </td>
-
-                    <td className="p-5">
-                      <div className="font-black text-slate-700 uppercase">{s.solicitante_nome}</div>
-                      <div className="text-[10px] text-blue-600 font-bold uppercase mt-0.5">
-                        {obterNomeSetorSolicitacao(s)}
-                      </div>
-                      {s.motivo && (
-                        <p className="text-[10px] text-slate-500 line-clamp-2 mt-1 font-medium whitespace-pre-wrap break-words" title={s.motivo}>
-                          📝 {renderizarMotivoComLinks(s.motivo)}
-                        </p>
-                      )}
-                    </td>
-
-                    <td className="p-5 font-bold text-slate-700">
-                      {s.fornecedor_nome ? (
-                        <span className="text-slate-800">🚚 {s.fornecedor_nome}</span>
-                      ) : (
-                        <span className="text-slate-400 font-normal italic">A definir / Cotação</span>
-                      )}
-
-                      {s.nota_fiscal_numero && (
-                        <div className="flex flex-col gap-1 mt-1">
-                          <div className="flex items-center gap-1 text-[11px] text-slate-700 font-bold">
-                            <span>📄 NF #{s.nota_fiscal_numero}</span>
-                            {s.nf_url_danfe && (
-                              <a
-                                href={`${BASE_URL}${s.nf_url_danfe}`}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="text-blue-600 hover:text-blue-800 text-[10px]"
-                                title="Abrir DANFE da Nota"
-                              >
-                                ↗
-                              </a>
-                            )}
-                          </div>
-
-                          {s.total_boletos > 0 ? (
-                            s.boletos_atrasados > 0 ? (
-                              <span className="inline-flex items-center text-[9px] font-black text-rose-700 bg-rose-100 px-2 py-0.5 rounded-md uppercase w-max border border-rose-200 animate-pulse">
-                                🚨 Boleto Atrasado ({s.boletos_atrasados})
-                              </span>
-                            ) : s.boletos_vencendo_breve > 0 ? (
-                              <span className="inline-flex items-center text-[9px] font-black text-amber-700 bg-amber-100 px-2 py-0.5 rounded-md uppercase w-max border border-amber-200">
-                                ⏳ Vence em Breve ({s.proximo_vencimento_boleto ? new Date(s.proximo_vencimento_boleto).toLocaleDateString('pt-BR') : ''})
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center text-[9px] font-black text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded-md uppercase w-max border border-emerald-200">
-                                ✓ Boletos em Dia / Quitado
-                              </span>
-                            )
-                          ) : s.nota_fiscal_id ? (
-                            <span className="text-[9px] text-slate-400 font-semibold italic">
-                              Sem boletos vinculados
+              {solicitacoesPaginadas.map(s => {
+                const marcado = selecionadosLote.includes(s.id);
+                return (
+                  <Fragment key={s.id}>
+                    <tr className={`hover:bg-slate-50/60 transition-colors ${marcado ? 'bg-indigo-50/50' : itemExpandidoId === s.id ? 'bg-blue-50/30' : ''}`}>
+                      <td className="p-4 text-center">
+                        <input
+                          type="checkbox"
+                          checked={marcado}
+                          onChange={() => toggleSelecionarLote(s.id)}
+                          className="w-4 h-4 rounded accent-indigo-600 cursor-pointer"
+                          title="Selecionar para fechamento de lote de compra"
+                        />
+                      </td>
+                      <td className="p-5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-mono font-black text-blue-600 bg-blue-50 px-2.5 py-1 rounded-xl">#{s.id}</span>
+                          {s.chamado_id && (
+                            <span className="text-[10px] font-black text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-lg" title="Gerado a partir de Ordem de Serviço">
+                              OS #{s.chamado_id}
                             </span>
-                          ) : null}
+                          )}
                         </div>
-                      )}
-
-                      {s.equipamento_nome && (
-                        <div className="text-[10px] text-blue-600 font-bold mt-1">⚙ {s.equipamento_nome}</div>
-                      )}
-                    </td>
-
-                    <td className="p-5 font-black text-slate-800">
-                      <div className="text-slate-700">Est: R$ {Number(s.valor_total_calculado || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
-                      {s.valor_real && Number(s.valor_real) > 0 && (
-                        <div className="text-[11px] text-emerald-600 font-bold mt-0.5">
-                          Real: R$ {Number(s.valor_real).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                        </div>
-                      )}
-                      <div className="flex items-center gap-1.5 flex-wrap mt-1.5">
-                        <button 
-                          onClick={() => {
-                            if (itemExpandidoId === s.id) {
-                              setItemExpandidoId(null);
-                            } else {
-                              setItemExpandidoId(s.id);
-                              carregarAnexosSolicitacao(s.id);
-                            }
-                          }}
-                          className="text-[10px] text-blue-600 hover:text-blue-800 font-bold flex items-center gap-1 bg-blue-50 px-2 py-0.5 rounded-lg cursor-pointer"
-                        >
-                          <span>{s.total_itens || (s.itens?.length) || 1} item(ns)</span>
-                          <span>{itemExpandidoId === s.id ? '▲' : '▼'}</span>
-                        </button>
-
-                        {Number(s.total_anexos || 0) > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setItemExpandidoId(s.id);
-                              carregarAnexosSolicitacao(s.id);
-                            }}
-                            className="text-[10px] text-purple-700 bg-purple-50 hover:bg-purple-100 border border-purple-200 font-black px-2 py-0.5 rounded-lg cursor-pointer"
-                            title="Ver cotações/documentos anexados"
-                          >
-                            📎 {s.total_anexos}
-                          </button>
-                        )}
-
-                        {Number(s.estoque_alimentado) === 1 && (
-                          <span
-                            className="text-[9px] text-emerald-700 bg-emerald-50 border border-emerald-200 font-black px-1.5 py-0.5 rounded-md uppercase"
-                            title="Itens já creditados no saldo do Almoxarifado"
-                          >
-                            📦 Estoque OK
-                          </span>
-                        )}
-                      </div>
-                    </td>
-
-                    <td className="p-5">
-                      <span className={`px-3 py-1 rounded-full text-[9px] font-black uppercase tracking-wider ${
-                        s.urgencia === 'Crítica' ? 'bg-rose-100 text-rose-700 border border-rose-200 animate-pulse' :
-                        s.urgencia === 'Alta' ? 'bg-amber-100 text-amber-700 border border-amber-200' : 'bg-slate-100 text-slate-600'
-                      }`}>
-                        {s.urgencia}
-                      </span>
-                    </td>
-                    
-                    <td className="p-5">
-                      <select
-                        value={s.status}
-                        onChange={e => handleAlterarStatus(s.id, e.target.value)}
-                        className={`p-2 rounded-xl text-[10px] font-black uppercase outline-none border cursor-pointer transition-all shadow-sm ${
-                          s.status === 'Entregue' || s.status === 'Comprado' ? 'bg-emerald-50 text-emerald-800 border-emerald-300' :
-                          s.status === 'Aprovado' ? 'bg-blue-50 text-blue-800 border-blue-300' :
-                          s.status === 'Negado' ? 'bg-rose-50 text-rose-800 border-rose-300' : 'bg-amber-50 text-amber-800 border-amber-300'
-                        }`}
-                      >
-                        <option value="Pendente">🟡 Pendente</option>
-                        <option value="Aprovado">🔵 Aprovado</option>
-                        <option value="Comprado">📦 Comprado</option>
-                        <option value="Entregue">🟢 Entregue / Baixado</option>
-                        <option value="Negado">🔴 Negado / Cancelado</option>
-                      </select>
-                    </td>
-
-                    <td className="p-5 text-center">
-                      <div className="flex justify-center gap-1.5">
-                        <button
-                          onClick={() => handleAbrirEdicao(s)}
-                          className="p-2 bg-slate-100 hover:bg-blue-50 hover:text-blue-600 text-slate-700 rounded-xl font-bold text-xs transition-all cursor-pointer"
-                          title="Editar Solicitação / Ver Cotações"
-                        >
-                          ✏️
-                        </button>
-                        <button
-                          onClick={() => handleImprimir(s.id)}
-                          className="p-2 bg-slate-100 hover:bg-indigo-50 hover:text-indigo-600 text-slate-700 rounded-xl font-bold text-xs transition-all cursor-pointer"
-                          title="Imprimir Requisição"
-                        >
-                          🖨️
-                        </button>
-                        {podeExcluir && (
-                          <button
-                            onClick={() => handleExcluir(s.id)}
-                            className="p-2 bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-xl font-bold text-xs transition-all cursor-pointer"
-                            title="Excluir Solicitação"
-                          >
-                            🗑️
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-
-                  {itemExpandidoId === s.id && (
-                    <tr className="bg-slate-50/80 border-b border-slate-200">
-                      <td colSpan="7" className="p-4 sm:p-6">
-                        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-                          
-                          <div className="lg:col-span-2 bg-white p-4 rounded-2xl border border-slate-200 shadow-inner">
-                            <div className="flex justify-between items-center mb-3">
-                              <span className="text-[10px] font-black uppercase text-slate-400 tracking-wider">
-                                📦 Itens da Solicitação #{s.id}
-                              </span>
-                              <span className="text-[10px] font-bold text-slate-500">
-                                Total: {s.itens?.length || 0} linha(s)
-                              </span>
-                            </div>
-
-                            <div className="overflow-x-auto">
-                              <table className="w-full text-left text-xs border-collapse">
-                                <thead>
-                                  <tr className="border-b border-slate-100 text-[10px] font-black text-slate-400 uppercase">
-                                    <th className="py-2">Item / Peça</th>
-                                    <th className="py-2 text-center">Tipo Almoxarifado</th>
-                                    <th className="py-2 text-center">Qtd</th>
-                                    <th className="py-2 text-right">Valor Est. Un.</th>
-                                    <th className="py-2 text-right">Subtotal</th>
-                                  </tr>
-                                </thead>
-                                <tbody className="divide-y divide-slate-50">
-                                  {s.itens && s.itens.length > 0 ? (
-                                    s.itens.map((it, idx) => (
-                                      <tr key={idx} className="hover:bg-slate-50">
-                                        <td className="py-2 font-bold text-slate-800">{it.descricao}</td>
-                                        <td className="py-2 text-center">
-                                          {it.insumo_id ? (
-                                            <span className="bg-emerald-100 text-emerald-700 text-[9px] font-black px-2 py-0.5 rounded-md uppercase">
-                                              ✓ Vinculado
-                                            </span>
-                                          ) : (
-                                            <span className="bg-slate-100 text-slate-500 text-[9px] font-bold px-2 py-0.5 rounded-md uppercase">
-                                              Avulso
-                                            </span>
-                                          )}
-                                        </td>
-                                        <td className="py-2 text-center font-black text-slate-700">{it.quantidade} un.</td>
-                                        <td className="py-2 text-right font-mono text-slate-600">
-                                          R$ {Number(it.valor_estimado || 0).toFixed(2)}
-                                        </td>
-                                        <td className="py-2 text-right font-mono font-bold text-slate-800">
-                                          R$ {(Number(it.quantidade || 0) * Number(it.valor_estimado || 0)).toFixed(2)}
-                                        </td>
-                                      </tr>
-                                    ))
-                                  ) : (
-                                    <tr>
-                                      <td colSpan="5" className="py-4 text-center text-slate-400 italic">
-                                        Nenhum item discriminado.
-                                      </td>
-                                    </tr>
-                                  )}
-                                </tbody>
-                              </table>
-                            </div>
+                        {s.lote_compra_codigo && (
+                          <div className="mt-1">
+                            <span className="text-[9px] font-mono font-black text-purple-800 bg-purple-100 border border-purple-200 px-1.5 py-0.5 rounded">
+                              💳 {s.lote_compra_codigo}
+                            </span>
                           </div>
+                        )}
+                        <div className="text-[10px] text-slate-400 font-bold mt-1.5">
+                          {new Date(s.data_solicitacao).toLocaleDateString('pt-BR')}
+                        </div>
+                      </td>
 
-                          <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-inner flex flex-col justify-between space-y-4">
-                            <div>
-                              <span className="text-[10px] font-black uppercase text-slate-400 tracking-wider block mb-2">
-                                📎 Cotações & Propostas Anexadas
-                              </span>
+                      <td className="p-5">
+                        <div className="font-black text-slate-700 uppercase">{s.solicitante_nome}</div>
+                        <div className="text-[10px] text-blue-600 font-bold uppercase mt-0.5">
+                          {obterNomeSetorSolicitacao(s)}
+                        </div>
+                        {s.motivo && (
+                          <p className="text-[10px] text-slate-500 line-clamp-2 mt-1 font-medium whitespace-pre-wrap break-words" title={s.motivo}>
+                            📝 {renderizarMotivoComLinks(s.motivo)}
+                          </p>
+                        )}
+                      </td>
 
-                              <div className="space-y-1.5 max-h-32 overflow-y-auto">
-                                {anexosExistentes.map(anexo => (
-                                  <div key={anexo.id} className="p-2 bg-slate-50 rounded-xl border border-slate-100 flex justify-between items-center text-xs">
-                                    <span className="font-bold text-slate-700 truncate max-w-[150px]" title={anexo.nome_original || anexo.arquivo_nome}>
-                                      📄 {anexo.nome_original || 'Cotação'}
-                                    </span>
-                                    <a
-                                      href={`${BASE_URL}${anexo.arquivo_nome}`}
-                                      target="_blank"
-                                      rel="noreferrer"
-                                      className="px-2 py-1 bg-blue-50 text-blue-600 hover:bg-blue-600 hover:text-white rounded-lg text-[10px] font-black uppercase transition-all"
-                                    >
-                                      Abrir ↗
-                                    </a>
-                                  </div>
-                                ))}
+                      <td className="p-5 font-bold text-slate-700">
+                        {s.fornecedor_nome ? (
+                          <span className="text-slate-800">🚚 {s.fornecedor_nome}</span>
+                        ) : (
+                          <span className="text-slate-400 font-normal italic">A definir / Cotação</span>
+                        )}
 
-                                {anexosExistentes.length === 0 && (
-                                  <p className="text-[11px] text-slate-400 italic py-2 text-center">
-                                    Nenhum documento anexado.
-                                  </p>
-                                )}
-                              </div>
+                        {s.forma_pagamento_nome && (
+                          <div className="text-[10px] font-black text-indigo-700 mt-0.5">
+                            💳 {s.forma_pagamento_nome} {Number(s.parcelas) > 1 ? `(${s.parcelas}x)` : ''}
+                          </div>
+                        )}
+
+                        {s.nota_fiscal_numero && (
+                          <div className="flex flex-col gap-1 mt-1">
+                            <div className="flex items-center gap-1 text-[11px] text-slate-700 font-bold">
+                              <span>📄 NF #{s.nota_fiscal_numero}</span>
+                              {s.nf_url_danfe && (
+                                <a
+                                  href={`${BASE_URL}${s.nf_url_danfe}`}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="text-blue-600 hover:text-blue-800 text-[10px]"
+                                  title="Abrir DANFE da Nota"
+                                >
+                                  ↗
+                                </a>
+                              )}
                             </div>
 
-                            {s.nota_fiscal_numero && (
-                              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 text-xs space-y-1.5">
-                                <span className="text-[10px] font-black uppercase text-slate-500 block border-b pb-1">
-                                  💰 Posição Financeira da Compra
+                            {s.total_boletos > 0 ? (
+                              s.boletos_atrasados > 0 ? (
+                                <span className="inline-flex items-center text-[9px] font-black text-rose-700 bg-rose-100 px-2 py-0.5 rounded-md uppercase w-max border border-rose-200 animate-pulse">
+                                  🚨 Boleto Atrasado ({s.boletos_atrasados})
                                 </span>
-                                <div className="flex justify-between text-slate-700">
-                                  <span>Faturado NF:</span>
-                                  <strong className="font-mono text-emerald-700">
-                                    R$ {Number(s.nf_valor_total || s.valor_real || 0).toFixed(2)}
-                                  </strong>
-                                </div>
-                                <div className="flex justify-between text-slate-700">
-                                  <span>Boletos Gerados:</span>
-                                  <strong>{s.total_boletos || 0} parcela(s)</strong>
-                                </div>
-                                {s.proximo_vencimento_boleto && (
-                                  <div className="flex justify-between text-slate-700">
-                                    <span>Próximo Vencimento:</span>
-                                    <strong className="text-amber-700">
-                                      {new Date(s.proximo_vencimento_boleto).toLocaleDateString('pt-BR')}
-                                    </strong>
-                                  </div>
-                                )}
-                              </div>
-                            )}
+                              ) : s.boletos_vencendo_breve > 0 ? (
+                                <span className="inline-flex items-center text-[9px] font-black text-amber-700 bg-amber-100 px-2 py-0.5 rounded-md uppercase w-max border border-amber-200">
+                                  ⏳ Vence em Breve ({s.proximo_vencimento_boleto ? new Date(s.proximo_vencimento_boleto).toLocaleDateString('pt-BR') : ''})
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center text-[9px] font-black text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded-md uppercase w-max border border-emerald-200">
+                                  ✓ Boletos em Dia / Quitado
+                                </span>
+                              )
+                            ) : s.nota_fiscal_id ? (
+                              <span className="text-[9px] text-slate-400 font-semibold italic">
+                                Sem boletos vinculados
+                              </span>
+                            ) : null}
                           </div>
+                        )}
 
+                        {s.equipamento_nome && (
+                          <div className="text-[10px] text-blue-600 font-bold mt-1">⚙ {s.equipamento_nome}</div>
+                        )}
+                      </td>
+
+                      <td className="p-5 font-black text-slate-800">
+                        <div className="text-slate-700">Est: R$ {Number(s.valor_total_calculado || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+                        {s.valor_real && Number(s.valor_real) > 0 && (
+                          <div className="text-[11px] text-emerald-600 font-bold mt-0.5">
+                            Real: R$ {Number(s.valor_real).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          </div>
+                        )}
+                        <div className="flex items-center gap-1.5 flex-wrap mt-1.5">
+                          <button 
+                            onClick={() => {
+                              if (itemExpandidoId === s.id) {
+                                setItemExpandidoId(null);
+                              } else {
+                                setItemExpandidoId(s.id);
+                                carregarAnexosSolicitacao(s.id);
+                              }
+                            }}
+                            className="text-[10px] text-blue-600 hover:text-blue-800 font-bold flex items-center gap-1 bg-blue-50 px-2 py-0.5 rounded-lg cursor-pointer"
+                          >
+                            <span>{s.total_itens || (s.itens?.length) || 1} item(ns)</span>
+                            <span>{itemExpandidoId === s.id ? '▲' : '▼'}</span>
+                          </button>
+
+                          {Number(s.total_anexos || 0) > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setItemExpandidoId(s.id);
+                                carregarAnexosSolicitacao(s.id);
+                              }}
+                              className="text-[10px] text-purple-700 bg-purple-50 hover:bg-purple-100 border border-purple-200 font-black px-2 py-0.5 rounded-lg cursor-pointer"
+                              title="Ver cotações/documentos anexados"
+                            >
+                              📎 {s.total_anexos}
+                            </button>
+                          )}
+
+                          {Number(s.estoque_alimentado) === 1 && (
+                            <span
+                              className="text-[9px] text-emerald-700 bg-emerald-50 border border-emerald-200 font-black px-1.5 py-0.5 rounded-md uppercase"
+                              title="Itens já creditados no saldo do Almoxarifado"
+                            >
+                              📦 Estoque OK
+                            </span>
+                          )}
+                        </div>
+                      </td>
+
+                      <td className="p-5">
+                        <span className={`px-3 py-1 rounded-full text-[9px] font-black uppercase tracking-wider ${
+                          s.urgencia === 'Crítica' ? 'bg-rose-100 text-rose-700 border border-rose-200 animate-pulse' :
+                          s.urgencia === 'Alta' ? 'bg-amber-100 text-amber-700 border border-amber-200' : 'bg-slate-100 text-slate-600'
+                        }`}>
+                          {s.urgencia}
+                        </span>
+                      </td>
+                      
+                      <td className="p-5">
+                        <select
+                          value={s.status}
+                          onChange={e => handleAlterarStatus(s.id, e.target.value)}
+                          className={`p-2 rounded-xl text-[10px] font-black uppercase outline-none border cursor-pointer transition-all shadow-sm ${
+                            s.status === 'Entregue' || s.status === 'Comprado' ? 'bg-emerald-50 text-emerald-800 border-emerald-300' :
+                            s.status === 'Aprovado' ? 'bg-blue-50 text-blue-800 border-blue-300' :
+                            s.status === 'Negado' ? 'bg-rose-50 text-rose-800 border-rose-300' : 'bg-amber-50 text-amber-800 border-amber-300'
+                          }`}
+                        >
+                          <option value="Pendente">🟡 Pendente</option>
+                          <option value="Aprovado">🔵 Aprovado</option>
+                          <option value="Comprado">📦 Comprado</option>
+                          <option value="Entregue">🟢 Entregue / Baixado</option>
+                          <option value="Negado">🔴 Negado / Cancelado</option>
+                        </select>
+                      </td>
+
+                      <td className="p-5 text-center">
+                        <div className="flex justify-center gap-1.5">
+                          <button
+                            onClick={() => handleAbrirEdicao(s)}
+                            className="p-2 bg-slate-100 hover:bg-blue-50 hover:text-blue-600 text-slate-700 rounded-xl font-bold text-xs transition-all cursor-pointer"
+                            title="Editar Solicitação / Ver Cotações"
+                          >
+                            ✏️
+                          </button>
+                          <button
+                            onClick={() => handleImprimir(s.id)}
+                            className="p-2 bg-slate-100 hover:bg-indigo-50 hover:text-indigo-600 text-slate-700 rounded-xl font-bold text-xs transition-all cursor-pointer"
+                            title="Imprimir Requisição"
+                          >
+                            🖨️
+                          </button>
+                          {podeExcluir && (
+                            <button
+                              onClick={() => handleExcluir(s.id)}
+                              className="p-2 bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-xl font-bold text-xs transition-all cursor-pointer"
+                              title="Excluir Solicitação"
+                            >
+                              🗑️
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
-                  )}
-                </Fragment>
-              ))}
+
+                    {itemExpandidoId === s.id && (
+                      <tr className="bg-slate-50/80 border-b border-slate-200">
+                        <td colSpan="8" className="p-4 sm:p-6">
+                          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                            
+                            <div className="lg:col-span-2 bg-white p-4 rounded-2xl border border-slate-200 shadow-inner">
+                              <div className="flex justify-between items-center mb-3">
+                                <span className="text-[10px] font-black uppercase text-slate-400 tracking-wider">
+                                  📦 Itens da Solicitação #{s.id}
+                                </span>
+                                <span className="text-[10px] font-bold text-slate-500">
+                                  Total: {s.itens?.length || 0} linha(s)
+                                </span>
+                              </div>
+
+                              <div className="overflow-x-auto">
+                                <table className="w-full text-left text-xs border-collapse">
+                                  <thead>
+                                    <tr className="border-b border-slate-100 text-[10px] font-black text-slate-400 uppercase">
+                                      <th className="py-2">Item / Peça</th>
+                                      <th className="py-2 text-center">Tipo Almoxarifado</th>
+                                      <th className="py-2 text-center">Qtd</th>
+                                      <th className="py-2 text-right">Valor Est. Un.</th>
+                                      <th className="py-2 text-right">Subtotal</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-50">
+                                    {s.itens && s.itens.length > 0 ? (
+                                      s.itens.map((it, idx) => (
+                                        <tr key={idx} className="hover:bg-slate-50">
+                                          <td className="py-2 font-bold text-slate-800">{it.descricao}</td>
+                                          <td className="py-2 text-center">
+                                            {it.insumo_id ? (
+                                              <span className="bg-emerald-100 text-emerald-700 text-[9px] font-black px-2 py-0.5 rounded-md uppercase">
+                                                ✓ Vinculado
+                                              </span>
+                                            ) : (
+                                              <span className="bg-slate-100 text-slate-500 text-[9px] font-bold px-2 py-0.5 rounded-md uppercase">
+                                                Avulso
+                                              </span>
+                                            )}
+                                          </td>
+                                          <td className="py-2 text-center font-black text-slate-700">{it.quantidade} un.</td>
+                                          <td className="py-2 text-right font-mono text-slate-600">
+                                            R$ {Number(it.valor_estimado || 0).toFixed(2)}
+                                          </td>
+                                          <td className="py-2 text-right font-mono font-bold text-slate-800">
+                                            R$ {(Number(it.quantidade || 0) * Number(it.valor_estimado || 0)).toFixed(2)}
+                                          </td>
+                                        </tr>
+                                      ))
+                                    ) : (
+                                      <tr>
+                                        <td colSpan="5" className="py-4 text-center text-slate-400 italic">
+                                          Nenhum item discriminado.
+                                        </td>
+                                      </tr>
+                                    )}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+
+                            <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-inner flex flex-col justify-between space-y-4">
+                              <div>
+                                <span className="text-[10px] font-black uppercase text-slate-400 tracking-wider block mb-2">
+                                  📎 Cotações & Propostas Anexadas
+                                </span>
+
+                                <div className="space-y-1.5 max-h-32 overflow-y-auto">
+                                  {anexosExistentes.map(anexo => (
+                                    <div key={anexo.id} className="p-2 bg-slate-50 rounded-xl border border-slate-100 flex justify-between items-center text-xs">
+                                      <span className="font-bold text-slate-700 truncate max-w-[150px]" title={anexo.nome_original || anexo.arquivo_nome}>
+                                        📄 {anexo.nome_original || 'Cotação'}
+                                      </span>
+                                      <a
+                                        href={`${BASE_URL}${anexo.arquivo_nome}`}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="px-2 py-1 bg-blue-50 text-blue-600 hover:bg-blue-600 hover:text-white rounded-lg text-[10px] font-black uppercase transition-all"
+                                      >
+                                        Abrir ↗
+                                      </a>
+                                    </div>
+                                  ))}
+
+                                  {anexosExistentes.length === 0 && (
+                                    <p className="text-[11px] text-slate-400 italic py-2 text-center">
+                                      Nenhum documento anexado.
+                                    </p>
+                                  )}
+                                </div>
+                              </div>
+
+                              {s.nota_fiscal_numero && (
+                                <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 text-xs space-y-1.5">
+                                  <span className="text-[10px] font-black uppercase text-slate-500 block border-b pb-1">
+                                    💰 Posição Financeira da Compra
+                                  </span>
+                                  <div className="flex justify-between text-slate-700">
+                                    <span>Faturado NF:</span>
+                                    <strong className="font-mono text-emerald-700">
+                                      R$ {Number(s.nf_valor_total || s.valor_real || 0).toFixed(2)}
+                                    </strong>
+                                  </div>
+                                  <div className="flex justify-between text-slate-700">
+                                    <span>Boletos Gerados:</span>
+                                    <strong>{s.total_boletos || 0} parcela(s)</strong>
+                                  </div>
+                                  {s.proximo_vencimento_boleto && (
+                                    <div className="flex justify-between text-slate-700">
+                                      <span>Próximo Vencimento:</span>
+                                      <strong className="text-amber-700">
+                                        {new Date(s.proximo_vencimento_boleto).toLocaleDateString('pt-BR')}
+                                      </strong>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                );
+              })}
 
               {solicitacoesFiltradas.length === 0 && (
                 <tr>
-                  <td colSpan="7" className="p-10 text-center text-slate-400 font-bold italic">
+                  <td colSpan="8" className="p-10 text-center text-slate-400 font-bold italic">
                     Nenhuma solicitação localizada com os filtros atuais.
                   </td>
                 </tr>
@@ -1054,6 +1257,190 @@ const SolicitacaoCompras = () => {
           </div>
         )}
       </div>
+
+      {/* ===================================================================== */}
+      {/* MODAL DE FECHAMENTO DE LOTE DE COMPRA NO CARTÃO                       */}
+      {/* ===================================================================== */}
+      {modalLoteAberto && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center z-50 p-4 print:hidden">
+          <div className="bg-white w-full max-w-3xl rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
+            <div className="bg-indigo-900 p-5 text-white font-black uppercase text-xs tracking-widest flex justify-between items-center shrink-0">
+              <span>💳 Fechar Lote de Compra no Cartão ({solicitacoesDoLote.length} Solicitação(ões))</span>
+              <button onClick={() => setModalLoteAberto(false)} className="text-lg cursor-pointer">✕</button>
+            </div>
+
+            <form onSubmit={handleConfirmarFechamentoLote} className="p-6 space-y-5 overflow-y-auto flex-1">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-indigo-50/60 p-4 rounded-2xl border border-indigo-100">
+                <div className="sm:col-span-2">
+                  <label className="text-[10px] font-black text-indigo-900 uppercase block mb-1">
+                    💳 Cartão de Crédito / Meio Utilizado *
+                  </label>
+                  <select
+                    required
+                    value={dadosLote.forma_pagamento_id}
+                    onChange={e => setDadosLote({ ...dadosLote, forma_pagamento_id: e.target.value })}
+                    className="w-full p-2.5 border-2 border-indigo-200 rounded-xl text-xs font-bold bg-white text-slate-900"
+                  >
+                    <option value="">Selecione o Cartão...</option>
+                    {formasPagamento.map(fp => (
+                      <option key={fp.id} value={fp.id}>
+                        {fp.nome} {fp.ultimos_digitos ? `(Final ${fp.ultimos_digitos})` : ''} — {fp.tipo}
+                      </option>
+                    ))}
+                  </select>
+                  {cartaoSelecionadoObj && (cartaoSelecionadoObj.dia_fechamento || cartaoSelecionadoObj.dia_vencimento) && (
+                    <span className="text-[10px] font-bold text-indigo-700 block mt-1">
+                      🗓️ Ciclo cadastrado: Fecha dia {cartaoSelecionadoObj.dia_fechamento || '-'} • Vence dia {cartaoSelecionadoObj.dia_vencimento || '-'}
+                    </span>
+                  )}
+                </div>
+
+                <div>
+                  <label className="text-[10px] font-black text-indigo-900 uppercase block mb-1">
+                    Parcelamento *
+                  </label>
+                  <select
+                    value={dadosLote.parcelas}
+                    onChange={e => setDadosLote({ ...dadosLote, parcelas: Number(e.target.value) })}
+                    className="w-full p-2.5 border-2 border-indigo-200 rounded-xl text-xs font-black bg-white text-slate-900"
+                  >
+                    {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 18, 24].map(n => (
+                      <option key={n} value={n}>{n === 1 ? '1x (À Vista na Fatura)' : `${n}x Parcelado`}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="text-[10px] font-black text-slate-500 uppercase block mb-1">
+                    Data da Compra *
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={dadosLote.data_compra}
+                    onChange={e => setDadosLote({ ...dadosLote, data_compra: e.target.value })}
+                    className="w-full p-2.5 border border-slate-200 rounded-xl text-xs font-bold bg-white"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="text-[10px] font-black text-slate-500 uppercase block mb-1">
+                    Fornecedor / Plataforma do Lote (Ex: Mercado Livre, Amazon)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Opcional — mantém o fornecedor de cada OC se vazio"
+                    value={dadosLote.fornecedor_lote}
+                    onChange={e => setDadosLote({ ...dadosLote, fornecedor_lote: e.target.value })}
+                    className="w-full p-2.5 border border-slate-200 rounded-xl text-xs font-bold bg-white"
+                  />
+                </div>
+              </div>
+
+              {/* LISTA DAS COMPRAS DO LOTE COM DESTINO E VALOR REAL EDITÁVEL */}
+              <div className="space-y-2">
+                <span className="text-[10px] font-black text-slate-500 uppercase tracking-wider block">
+                  Discriminação das Solicitações no Lote (Confirme o valor real pago em cada pedido):
+                </span>
+
+                <div className="border rounded-2xl overflow-hidden divide-y">
+                  {solicitacoesDoLote.map(s => (
+                    <div key={s.id} className="p-3 bg-white flex flex-col sm:flex-row justify-between sm:items-center gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-mono font-black text-xs text-blue-600 bg-blue-50 px-2 py-0.5 rounded">
+                            #{s.id}
+                          </span>
+                          <span className="text-[10px] font-black text-slate-700 uppercase">
+                            📍 {obterNomeSetorSolicitacao(s)}
+                          </span>
+                          {s.equipamento_nome && (
+                            <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded">
+                              ⚙️ {s.equipamento_nome}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-500 truncate mt-1">
+                          {s.motivo || 'Solicitação de compra'}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-[10px] font-bold text-slate-400">Valor Real R$</span>
+                        <input
+                          type="number"
+                          step="0.01"
+                          required
+                          value={dadosLote.valores_reais[s.id] ?? ''}
+                          onChange={e =>
+                            setDadosLote(prev => ({
+                              ...prev,
+                              valores_reais: { ...prev.valores_reais, [s.id]: e.target.value }
+                            }))
+                          }
+                          className="w-28 p-2 border-2 border-slate-200 rounded-xl text-right font-mono font-black text-xs bg-slate-50 focus:border-indigo-500 focus:bg-white outline-none"
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="text-[10px] font-black text-slate-400 uppercase block mb-1">
+                  Observações do Fechamento / Nº do Pedido na Plataforma
+                </label>
+                <input
+                  type="text"
+                  placeholder="Ex: Pedido Mercado Livre #200000984123 — Frete grátis"
+                  value={dadosLote.observacao_lote}
+                  onChange={e => setDadosLote({ ...dadosLote, observacao_lote: e.target.value })}
+                  className="w-full p-2.5 border border-slate-200 rounded-xl text-xs font-medium"
+                />
+              </div>
+
+              {/* RESUMO FINANCEIRO DO LOTE E DAS PARCELAS */}
+              <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-2xl flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+                <div>
+                  <span className="text-[10px] font-black text-emerald-800 uppercase block">
+                    Projeção na Fatura do Cartão
+                  </span>
+                  <span className="text-xs font-bold text-emerald-900">
+                    {dadosLote.parcelas}x de{' '}
+                    <strong className="font-mono text-sm">
+                      R$ {(totalModalLote / Math.max(1, Number(dadosLote.parcelas))).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </strong>{' '}
+                    (vencimentos calculados pelo ciclo do cartão)
+                  </span>
+                </div>
+                <div className="text-right">
+                  <span className="text-[10px] font-black text-emerald-700 uppercase block">Total do Lote</span>
+                  <span className="text-xl font-black font-mono text-emerald-700">
+                    R$ {totalModalLote.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex gap-3 pt-2 border-t">
+                <button
+                  type="button"
+                  onClick={() => setModalLoteAberto(false)}
+                  className="flex-1 bg-slate-100 py-3 rounded-2xl font-black text-xs uppercase text-slate-600 hover:bg-slate-200 cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={salvandoLote}
+                  className="flex-[2] bg-emerald-600 hover:bg-emerald-700 text-white py-3 rounded-2xl font-black text-xs uppercase shadow-lg cursor-pointer"
+                >
+                  {salvandoLote ? 'Processando Lote...' : '✅ Confirmar Compra & Gerar Parcelas'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* MODAL DE NOVA / EDITAR SOLICITAÇÃO COM UPLOAD DE COTAÇÕES */}
       {modalNova && (

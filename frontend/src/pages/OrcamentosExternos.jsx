@@ -6,9 +6,12 @@ export default function OrcamentosExternos() {
   const [fornecedores, setFornecedores] = useState([]);
   const [setores, setSetores] = useState([]);
   const [chamadosDisponiveis, setChamadosDisponiveis] = useState([]);
+  const [formasPagamento, setFormasPagamento] = useState([]);
+  const [notasFiscais, setNotasFiscais] = useState([]);
+
   const [modalNovo, setModalNovo] = useState(false);
   const [carregandoChamados, setCarregandoChamados] = useState(false);
-  const [processandoAprovacao, setProcessandoAprovacao] = useState(null);
+  const [processandoAprovacao, setProcessandoAprovacao] = useState(false);
 
   // Estados de Edição
   const [orcamentoEmEdicaoId, setOrcamentoEmEdicaoId] = useState(null);
@@ -26,15 +29,38 @@ export default function OrcamentosExternos() {
   const [novoAvulsoDesc, setNovoAvulsoDesc] = useState('');
   const [novoAvulsoValor, setNovoAvulsoValor] = useState('');
 
-  // 🛡️ Helper de Autenticação
+  // Modal de Aprovação Financeira (Meio de Pagamento + Parcelas)
+  const [modalAprovar, setModalAprovar] = useState(false);
+  const [orcParaAprovar, setOrcParaAprovar] = useState(null);
+  const [aprovFormaPagamentoId, setAprovFormaPagamentoId] = useState('');
+  const [aprovParcelas, setAprovParcelas] = useState(1);
+  const [aprovJustificativa, setAprovJustificativa] = useState('Aprovado pela coordenação / diretoria para execução imediata');
+
+  // Modal de Vínculo de Nota Fiscal pós-aprovação
+  const [modalVincularNf, setModalVincularNf] = useState(false);
+  const [orcParaNf, setOrcParaNf] = useState(null);
+  const [nfSelecionadaId, setNfSelecionadaId] = useState('');
+  const [nfNumeroManual, setNfNumeroManual] = useState('');
+  const [salvandoVinculoNf, setSalvandoVinculoNf] = useState(false);
+
+  // Helper de Autenticação
   const obterHeadersAuth = useCallback(() => {
-    const nivel = localStorage.getItem('usuario_nivel') || localStorage.getItem('nivel') || 'admin';
-    const usuarioId = localStorage.getItem('usuario_id') || localStorage.getItem('id') || '1';
+    let nivel = localStorage.getItem('usuario_nivel') || localStorage.getItem('nivel') || '';
+    let usuarioId = localStorage.getItem('usuario_id') || localStorage.getItem('id') || '1';
+    if (!nivel) {
+      try {
+        const userObj = JSON.parse(localStorage.getItem('user') || '{}');
+        nivel = userObj.nivel || 'admin';
+        usuarioId = userObj.id || usuarioId;
+      } catch {
+        nivel = 'admin';
+      }
+    }
     const token = localStorage.getItem('token') || '';
 
     const headers = {
       'x-usuario-nivel': nivel.toLowerCase(),
-      'x-usuario-id': usuarioId
+      'x-usuario-id': String(usuarioId)
     };
 
     if (token) {
@@ -51,15 +77,19 @@ export default function OrcamentosExternos() {
         'Content-Type': 'application/json'
       };
 
-      const [resOrc, resForn, resSet] = await Promise.all([
+      const [resOrc, resForn, resSet, resFp, resNf] = await Promise.all([
         fetch('/api/orcamentos-externos', { headers }).then(r => r.ok ? r.json() : []),
         fetch('/api/fornecedores', { headers }).then(r => r.ok ? r.json() : []),
-        fetch('/api/setores', { headers }).then(r => r.ok ? r.json() : [])
+        fetch('/api/setores', { headers }).then(r => r.ok ? r.json() : []),
+        fetch('/api/formas-pagamento', { headers }).then(r => r.ok ? r.json() : []),
+        fetch('/api/notas-fiscais', { headers }).then(r => r.ok ? r.json() : [])
       ]);
 
       setOrcamentos(Array.isArray(resOrc) ? resOrc : []);
       setFornecedores(Array.isArray(resForn) ? resForn : []);
       setSetores(Array.isArray(resSet) ? resSet : []);
+      setFormasPagamento(Array.isArray(resFp) ? resFp : []);
+      setNotasFiscais(Array.isArray(resNf) ? resNf : []);
     } catch (err) {
       console.error('Erro ao carregar dados iniciais:', err);
     }
@@ -106,9 +136,9 @@ export default function OrcamentosExternos() {
       const headers = obterHeadersAuth();
       const res = await fetch(`/api/orcamentos-externos/${orc.id}`, { headers });
       if (!res.ok) throw new Error('Erro ao buscar detalhes do orçamento.');
-      
+
       const data = await res.json();
-      
+
       setOrcamentoEmEdicaoId(orc.id);
       setFornecedorId(data.orcamento.fornecedor_id || '');
       setSetorGeralId(data.orcamento.setor_id || '');
@@ -245,25 +275,38 @@ export default function OrcamentosExternos() {
     }
   };
 
-  const handleAprovarOrcamento = async (orc) => {
-    const confirmar = window.confirm(
-      `Deseja realmente APROVAR o orçamento ${orc.codigo_orcamento} no valor de R$ ${Number(orc.valor_total).toFixed(2)}?\n\nIsso irá lançar o gasto no centro de custos do setor predial, autorizar o serviço e atualizar as OSs para "Em Atendimento".`
-    );
-    if (!confirmar) return;
+  // =========================================================================
+  // MODAL DE APROVAÇÃO FINANCEIRA (CARTÃO / PIX / BOLETO + PARCELAS)
+  // =========================================================================
+  const abrirModalAprovacao = (orc) => {
+    setOrcParaAprovar(orc);
+    setAprovFormaPagamentoId(orc.forma_pagamento_id ? String(orc.forma_pagamento_id) : '');
+    setAprovParcelas(orc.parcelas || 1);
+    setAprovJustificativa('Aprovado pela coordenação / diretoria para execução imediata');
+    setModalAprovar(true);
+  };
 
-    setProcessandoAprovacao(orc.id);
+  const handleConfirmarAprovacao = async (e) => {
+    e.preventDefault();
+    if (!orcParaAprovar) return;
+
+    setProcessandoAprovacao(true);
     try {
       const headers = {
         ...obterHeadersAuth(),
         'Content-Type': 'application/json'
       };
 
-      const res = await fetch(`/api/orcamentos-externos/${orc.id}/aprovar`, {
+      const fpObj = formasPagamento.find(f => String(f.id) === String(aprovFormaPagamentoId));
+
+      const res = await fetch(`/api/orcamentos-externos/${orcParaAprovar.id}/aprovar`, {
         method: 'PATCH',
         headers,
         body: JSON.stringify({
-          forma_pagamento: orc.observacoes || 'Conforme Proposta Comercial',
-          justificativa: 'Aprovado pela coordenação / diretoria para execução imediata'
+          forma_pagamento_id: aprovFormaPagamentoId || null,
+          parcelas: Number(aprovParcelas) || 1,
+          forma_pagamento: fpObj ? `${fpObj.nome} (${aprovParcelas}x)` : (orcParaAprovar.observacoes || 'Conforme Proposta Comercial'),
+          justificativa: aprovJustificativa
         })
       });
 
@@ -271,6 +314,8 @@ export default function OrcamentosExternos() {
 
       if (res.ok && data.success) {
         alert(data.message || 'Orçamento aprovado e lançado com sucesso! 💰');
+        setModalAprovar(false);
+        setOrcParaAprovar(null);
         carregarDadosIniciais();
       } else {
         alert(`Erro: ${data.error || 'Falha ao aprovar orçamento.'}`);
@@ -279,20 +324,69 @@ export default function OrcamentosExternos() {
       console.error(err);
       alert('Erro de conexão ao processar aprovação.');
     } finally {
-      setProcessandoAprovacao(null);
+      setProcessandoAprovacao(false);
+    }
+  };
+
+  // =========================================================================
+  // MODAL DE VÍNCULO DE NOTA FISCAL / RECIBO AO ORÇAMENTO
+  // =========================================================================
+  const abrirModalVincularNf = (orc) => {
+    setOrcParaNf(orc);
+    setNfSelecionadaId(orc.nota_fiscal_id ? String(orc.nota_fiscal_id) : '');
+    setNfNumeroManual(orc.nota_fiscal_numero || '');
+    setModalVincularNf(true);
+  };
+
+  const handleSalvarVinculoNf = async (e) => {
+    e.preventDefault();
+    if (!orcParaNf) return;
+
+    setSalvandoVinculoNf(true);
+    try {
+      const headers = {
+        ...obterHeadersAuth(),
+        'Content-Type': 'application/json'
+      };
+
+      const nfObj = notasFiscais.find(n => String(n.id) === String(nfSelecionadaId));
+      const numeroFinal = nfObj ? nfObj.numero_nf : nfNumeroManual;
+
+      const res = await fetch(`/api/orcamentos-externos/${orcParaNf.id}/vincular-nf`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({
+          nota_fiscal_id: nfSelecionadaId || null,
+          nota_fiscal_numero: numeroFinal || null
+        })
+      });
+
+      const data = await res.json();
+      if (res.ok && data.success) {
+        alert(data.message || 'Nota Fiscal vinculada com sucesso!');
+        setModalVincularNf(false);
+        setOrcParaNf(null);
+        carregarDadosIniciais();
+      } else {
+        alert(`Erro: ${data.error || 'Falha ao vincular nota fiscal.'}`);
+      }
+    } catch {
+      alert('Erro de conexão ao vincular nota fiscal.');
+    } finally {
+      setSalvandoVinculoNf(false);
     }
   };
 
   return (
     <div className="p-6 bg-slate-50 min-h-screen font-sans text-slate-800">
       {/* Topo da Página */}
-      <div className="flex justify-between items-center bg-white p-6 rounded-3xl shadow-sm border border-slate-100 mb-6">
+      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 bg-white p-6 rounded-3xl shadow-sm border border-slate-100 mb-6">
         <div>
           <h1 className="text-xl font-black text-slate-800 uppercase flex items-center gap-2">
             <span>📑</span> Orçamentos & Lotes Externos
           </h1>
           <p className="text-xs font-bold text-slate-400 uppercase mt-0.5">
-            Gestão de Propostas Comerciais, Obras e Manutenções
+            Fluxo de Serviços: Orçamento → Aprovação Financeira (Cartão/PIX/Boleto) → NFS-e / OS / Predial
           </p>
         </div>
         <button
@@ -313,99 +407,309 @@ export default function OrcamentosExternos() {
 
       {/* Tabela de Orçamentos */}
       <div className="bg-white rounded-3xl shadow-sm border border-slate-100 overflow-hidden">
-        <table className="w-full text-left text-xs">
-          <thead className="bg-slate-50 border-b border-slate-100 text-[10px] font-black text-slate-400 uppercase">
-            <tr>
-              <th className="p-4">Código</th>
-              <th className="p-4">Fornecedor</th>
-              <th className="p-4">Setor / Obra</th>
-              <th className="p-4">Data</th>
-              <th className="p-4 text-center">Status</th>
-              <th className="p-4 text-center">Itens</th>
-              <th className="p-4 text-right">Valor Total</th>
-              <th className="p-4 text-center">Ações</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-100">
-            {orcamentos.map((orc) => {
-              const estaAprovado = orc.status === 'Aprovado Financeiro';
-              return (
-                <tr key={orc.id} className="hover:bg-slate-50/50">
-                  <td className="p-4 font-black text-blue-600 font-mono">{orc.codigo_orcamento}</td>
-                  <td className="p-4 font-bold text-slate-700">{orc.fornecedor_nome || 'Prestador Avulso'}</td>
-                  <td className="p-4 font-bold text-slate-500">{orc.setor_nome || 'Geral / Predial'}</td>
-                  <td className="p-4 text-slate-500 font-bold">{new Date(orc.data_emissao).toLocaleDateString('pt-BR')}</td>
-                  <td className="p-4 text-center">
-                    <span className={`px-2.5 py-1 rounded-full text-[9px] font-black uppercase inline-block ${
-                      estaAprovado
-                        ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
-                        : 'bg-amber-100 text-amber-800 border border-amber-300'
-                    }`}>
-                      {estaAprovado ? '✅ Aprovado' : '⏳ Pendente'}
-                    </span>
-                  </td>
-                  <td className="p-4 text-center font-bold">{orc.total_itens}</td>
-                  <td className="p-4 text-right font-black font-mono text-emerald-600">
-                    R$ {Number(orc.valor_total).toFixed(2)}
-                  </td>
-                  <td className="p-4 text-center">
-                    <div className="flex items-center justify-center gap-1.5">
-                      {!estaAprovado && (
-                        <>
-                          <button
-                            onClick={() => abrirModalEdicao(orc)}
-                            className="px-2.5 py-1.5 bg-blue-500 hover:bg-blue-600 text-white rounded-xl text-[10px] font-black uppercase transition-all shadow-xs"
-                            title="Editar Orçamento"
-                          >
-                            ✏️ Editar
-                          </button>
-                          <button
-                            onClick={() => handleAprovarOrcamento(orc)}
-                            disabled={processandoAprovacao === orc.id}
-                            className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-300 text-white rounded-xl text-[10px] font-black uppercase transition-all shadow-xs active:scale-95"
-                            title="Aprovar e lançar nas despesas prediais"
-                          >
-                            {processandoAprovacao === orc.id ? 'Aprovando...' : 'Aprovar'}
-                          </button>
-                        </>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-50 border-b border-slate-100 text-[10px] font-black text-slate-400 uppercase">
+              <tr>
+                <th className="p-4">Código / Emissão</th>
+                <th className="p-4">Fornecedor & Setor</th>
+                <th className="p-4">Pagamento & Nota Fiscal</th>
+                <th className="p-4 text-center">Status</th>
+                <th className="p-4 text-center">Itens</th>
+                <th className="p-4 text-right">Valor Total</th>
+                <th className="p-4 text-center">Ações</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {orcamentos.map((orc) => {
+                const estaAprovado = orc.status === 'Aprovado Financeiro';
+                return (
+                  <tr key={orc.id} className="hover:bg-slate-50/50">
+                    <td className="p-4 align-top">
+                      <span className="font-black text-blue-600 font-mono block">{orc.codigo_orcamento}</span>
+                      <span className="text-[11px] text-slate-400 font-bold">
+                        {new Date(orc.data_emissao).toLocaleDateString('pt-BR')}
+                      </span>
+                    </td>
+
+                    <td className="p-4 align-top">
+                      <span className="font-black text-slate-800 uppercase block">
+                        {orc.fornecedor_nome || 'Prestador Avulso'}
+                      </span>
+                      <span className="text-[11px] font-bold text-slate-500 block mt-0.5">
+                        📍 {orc.setor_nome || 'Geral / Predial'}
+                      </span>
+                    </td>
+
+                    <td className="p-4 align-top space-y-1">
+                      {orc.forma_pagamento_nome ? (
+                        <div className="inline-flex items-center gap-1 px-2 py-0.5 bg-indigo-50 text-indigo-800 border border-indigo-200 rounded-md text-[10px] font-black">
+                          <span>💳 {orc.forma_pagamento_nome}</span>
+                          {orc.forma_pagamento_digitos && <span>({orc.forma_pagamento_digitos})</span>}
+                          {Number(orc.parcelas) > 1 && <span>• {orc.parcelas}x</span>}
+                        </div>
+                      ) : (
+                        <span className="text-[10px] text-slate-400 italic block">Aguardando definição financeira</span>
                       )}
 
-                      {orc.anexo_url && (
-                        <a
-                          href={orc.anexo_url}
+                      <div className="flex flex-wrap items-center gap-1">
+                        {orc.nota_fiscal_numero ? (
+                          <span className="px-2 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-md text-[9px] font-black uppercase">
+                            🧾 NF #{orc.nota_fiscal_numero}
+                          </span>
+                        ) : (
+                          estaAprovado && (
+                            <span className="px-2 py-0.5 bg-slate-100 text-slate-500 rounded-md text-[9px] font-bold uppercase">
+                              Sem NFS-e vinculada
+                            </span>
+                          )
+                        )}
+                      </div>
+                    </td>
+
+                    <td className="p-4 text-center align-top">
+                      <span className={`px-2.5 py-1 rounded-full text-[9px] font-black uppercase inline-block ${
+                        estaAprovado
+                          ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                          : 'bg-amber-100 text-amber-800 border border-amber-300'
+                      }`}>
+                        {estaAprovado ? '✅ Aprovado' : '⏳ Pendente'}
+                      </span>
+                    </td>
+
+                    <td className="p-4 text-center font-bold align-top">{orc.total_itens}</td>
+
+                    <td className="p-4 text-right font-black font-mono text-emerald-600 align-top">
+                      R$ {Number(orc.valor_total).toFixed(2)}
+                    </td>
+
+                    <td className="p-4 text-center align-top">
+                      <div className="flex items-center justify-center gap-1.5 flex-wrap">
+                        {!estaAprovado ? (
+                          <>
+                            <button
+                              onClick={() => abrirModalEdicao(orc)}
+                              className="px-2.5 py-1.5 bg-blue-500 hover:bg-blue-600 text-white rounded-xl text-[10px] font-black uppercase transition-all shadow-xs"
+                              title="Editar Orçamento"
+                            >
+                              ✏️ Editar
+                            </button>
+                            <button
+                              onClick={() => abrirModalAprovacao(orc)}
+                              className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-[10px] font-black uppercase transition-all shadow-xs active:scale-95"
+                              title="Autorizar financeiramente e escolher meio de pagamento"
+                            >
+                              💰 Aprovar
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            onClick={() => abrirModalVincularNf(orc)}
+                            className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-[10px] font-black uppercase transition-all shadow-xs"
+                            title="Vincular Nota Fiscal de Serviço"
+                          >
+                            🧾 {orc.nota_fiscal_numero ? 'Alterar NF' : 'Vincular NF'}
+                          </button>
+                        )}
+
+                        {orc.anexo_url && (
+                          <a
+                            href={orc.anexo_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="px-2.5 py-1.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-[10px] font-black uppercase transition-colors shadow-xs"
+                            title="Abrir Anexo Original"
+                          >
+                            📎 Anexo
+                          </a>
+                        )}
+
+                        <Link
+                          to={`/orcamentos-externos/${orc.id}/imprimir`}
                           target="_blank"
-                          rel="noreferrer"
-                          className="px-2.5 py-1.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-[10px] font-black uppercase transition-colors shadow-xs"
-                          title="Abrir Anexo Original"
+                          className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-[10px] font-black uppercase transition-colors shadow-xs"
                         >
-                          📎 Anexo
-                        </a>
-                      )}
-
-                      <Link
-                        to={`/orcamentos-externos/${orc.id}/imprimir`}
-                        target="_blank"
-                        className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-[10px] font-black uppercase transition-colors shadow-xs"
-                      >
-                        🖨️ Espelho
-                      </Link>
-                    </div>
+                          🖨️ Espelho
+                        </Link>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+              {orcamentos.length === 0 && (
+                <tr>
+                  <td colSpan="7" className="text-center p-8 text-slate-400 font-bold italic">
+                    Nenhum orçamento consolidado até o momento.
                   </td>
                 </tr>
-              );
-            })}
-            {orcamentos.length === 0 && (
-              <tr>
-                <td colSpan="8" className="text-center p-8 text-slate-400 font-bold italic">
-                  Nenhum orçamento consolidado até o momento.
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
 
-      {/* Modal de Cadastro / Edição Completa */}
+      {/* ===================================================================== */}
+      {/* MODAL 1: APROVAÇÃO FINANCEIRA COM MEIO DE PAGAMENTO                   */}
+      {/* ===================================================================== */}
+      {modalAprovar && orcParaAprovar && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+          <div className="bg-white w-full max-w-lg rounded-3xl shadow-2xl overflow-hidden">
+            <div className="bg-emerald-700 p-5 text-white flex justify-between items-center">
+              <div>
+                <h3 className="font-black text-xs uppercase tracking-widest">
+                  💰 Autorização Financeira — {orcParaAprovar.codigo_orcamento}
+                </h3>
+                <p className="text-[11px] text-emerald-100 mt-0.5">
+                  {orcParaAprovar.fornecedor_nome} • R$ {Number(orcParaAprovar.valor_total).toFixed(2)}
+                </p>
+              </div>
+              <button onClick={() => setModalAprovar(false)} className="text-lg font-bold">✕</button>
+            </div>
+
+            <form onSubmit={handleConfirmarAprovacao} className="p-6 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-2">
+                  <label className="text-[10px] font-black text-slate-500 uppercase block mb-1">
+                    💳 Meio de Pagamento Autorizado *
+                  </label>
+                  <select
+                    required
+                    value={aprovFormaPagamentoId}
+                    onChange={e => setAprovFormaPagamentoId(e.target.value)}
+                    className="w-full p-2.5 border-2 border-emerald-200 rounded-xl bg-emerald-50/30 font-bold text-xs text-slate-900"
+                  >
+                    <option value="">Selecione Cartão, PIX, Boleto...</option>
+                    {formasPagamento.map(fp => (
+                      <option key={fp.id} value={fp.id}>
+                        {fp.nome} {fp.ultimos_digitos ? `(Final ${fp.ultimos_digitos})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="text-[10px] font-black text-slate-500 uppercase block mb-1">
+                    Parcelas
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="48"
+                    value={aprovParcelas}
+                    onChange={e => setAprovParcelas(e.target.value)}
+                    className="w-full p-2.5 border-2 border-slate-200 rounded-xl font-bold text-xs text-center bg-white"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="text-[10px] font-black text-slate-500 uppercase block mb-1">
+                  Parecer / Justificativa da Aprovação
+                </label>
+                <textarea
+                  rows={2}
+                  value={aprovJustificativa}
+                  onChange={e => setAprovJustificativa(e.target.value)}
+                  className="w-full p-2.5 border border-slate-200 rounded-xl text-xs resize-none"
+                />
+              </div>
+
+              <div className="p-3 bg-slate-50 rounded-2xl border text-[11px] text-slate-600">
+                Ao confirmar, o sistema autoriza o serviço nas OSs vinculadas, apropria o custo no prontuário do ativo/setor predial e registra o lançamento no extrato do meio de pagamento selecionado.
+              </div>
+
+              <div className="flex gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setModalAprovar(false)}
+                  className="flex-1 py-2.5 bg-slate-100 text-slate-600 font-black text-xs uppercase rounded-xl"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={processandoAprovacao}
+                  className="flex-[2] py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs uppercase rounded-xl shadow-md"
+                >
+                  {processandoAprovacao ? 'Processando...' : '✅ Confirmar Aprovação'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* MODAL 2: VINCULAR NOTA FISCAL DE SERVIÇO (NFS-e)                      */}
+      {/* ===================================================================== */}
+      {modalVincularNf && orcParaNf && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+          <div className="bg-white w-full max-w-lg rounded-3xl shadow-2xl overflow-hidden">
+            <div className="bg-indigo-700 p-5 text-white flex justify-between items-center">
+              <h3 className="font-black text-xs uppercase tracking-widest">
+                🧾 Vincular Nota Fiscal — {orcParaNf.codigo_orcamento}
+              </h3>
+              <button onClick={() => setModalVincularNf(false)} className="text-lg font-bold">✕</button>
+            </div>
+
+            <form onSubmit={handleSalvarVinculoNf} className="p-6 space-y-4">
+              <div>
+                <label className="text-[10px] font-black text-slate-500 uppercase block mb-1">
+                  Selecionar Nota Fiscal já Lançada no Módulo Fiscal
+                </label>
+                <select
+                  value={nfSelecionadaId}
+                  onChange={e => setNfSelecionadaId(e.target.value)}
+                  className="w-full p-2.5 border-2 border-indigo-100 rounded-xl bg-white font-bold text-xs"
+                >
+                  <option value="">Nenhuma NF cadastrada ainda (informar número abaixo)</option>
+                  {notasFiscais.map(nf => (
+                    <option key={nf.id} value={nf.id}>
+                      NF #{nf.numero_nf} — {nf.fornecedor_nome} (R$ {Number(nf.valor_total || 0).toFixed(2)})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {!nfSelecionadaId && (
+                <div>
+                  <label className="text-[10px] font-black text-slate-500 uppercase block mb-1">
+                    Ou digite o Número da NFS-e / Recibo
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Ex: 0004512"
+                    value={nfNumeroManual}
+                    onChange={e => setNfNumeroManual(e.target.value)}
+                    className="w-full p-2.5 border border-slate-200 rounded-xl text-xs font-bold"
+                  />
+                </div>
+              )}
+
+              <div className="flex gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setModalVincularNf(false)}
+                  className="flex-1 py-2.5 bg-slate-100 text-slate-600 font-black text-xs uppercase rounded-xl"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={salvandoVinculoNf}
+                  className="flex-[2] py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs uppercase rounded-xl shadow-md"
+                >
+                  {salvandoVinculoNf ? 'Salvando...' : 'Salvar Vínculo Fiscal'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* MODAL 3: CADASTRO / EDIÇÃO COMPLETA DO ORÇAMENTO                      */}
+      {/* ===================================================================== */}
       {modalNovo && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
           <div className="bg-white w-full max-w-4xl max-h-[92vh] rounded-3xl shadow-2xl flex flex-col overflow-hidden animate-in zoom-in duration-150">
@@ -417,8 +721,6 @@ export default function OrcamentosExternos() {
             </div>
 
             <form onSubmit={handleSalvarLote} className="p-6 overflow-y-auto space-y-4 flex-1">
-              
-              {/* Seleção de Fornecedor e Setor Padrão do Lote */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 <div>
                   <label className="text-[10px] font-black text-slate-400 uppercase block mb-1">
@@ -459,7 +761,7 @@ export default function OrcamentosExternos() {
                 <span className="text-[10px] font-black text-amber-800 uppercase tracking-wider block">
                   🔨 Adicionar Serviço Avulso / Predial (Sem OS)
                 </span>
-                
+
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
                   <div className="sm:col-span-5">
                     <input
@@ -470,7 +772,7 @@ export default function OrcamentosExternos() {
                       className="w-full p-2 text-xs border border-amber-200 bg-white rounded-lg font-bold outline-none focus:border-amber-500"
                     />
                   </div>
-                  
+
                   <div className="sm:col-span-4">
                     <select
                       value={novoAvulsoSetorId}
@@ -498,7 +800,7 @@ export default function OrcamentosExternos() {
 
                 <textarea
                   rows={2}
-                  placeholder="Detalhamento técnico detalhado para diretoria (Ex: Medindo 15m lineares em chapa galvanizada dobrada com cantoneiras...)"
+                  placeholder="Detalhamento técnico detalhado para diretoria..."
                   value={novoAvulsoDesc}
                   onChange={e => setNovoAvulsoDesc(e.target.value)}
                   className="w-full p-2 text-xs border border-amber-200 bg-white rounded-lg outline-none resize-none focus:border-amber-500"
@@ -551,7 +853,7 @@ export default function OrcamentosExternos() {
                 </div>
               </details>
 
-              {/* Lista Consolidada de Itens que Comporão o Lote */}
+              {/* Lista Consolidada de Itens */}
               {itensLote.length > 0 && (
                 <div className="space-y-3 pt-3 border-t border-slate-200">
                   <h4 className="text-[10px] font-black text-slate-500 uppercase tracking-wider flex justify-between items-center">
@@ -567,13 +869,9 @@ export default function OrcamentosExternos() {
                             <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded bg-slate-200 text-slate-700">
                               {it.chamado_id ? `🔧 OS #${it.chamado_id}` : '🧱 PRED / AVULSO'}
                             </span>
-                            <span className="font-black text-xs text-slate-800">
-                              {it.item_titulo}
-                            </span>
+                            <span className="font-black text-xs text-slate-800">{it.item_titulo}</span>
                           </div>
-                          <p className="text-[10px] font-bold text-slate-500 mt-0.5 truncate">
-                            📍 {it.setor_nome}
-                          </p>
+                          <p className="text-[10px] font-bold text-slate-500 mt-0.5 truncate">📍 {it.setor_nome}</p>
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0">
@@ -613,7 +911,6 @@ export default function OrcamentosExternos() {
                 </div>
               )}
 
-              {/* Anexo de Arquivo */}
               <div>
                 <label className="text-[10px] font-black text-slate-400 uppercase block mb-1">
                   Cópia do Orçamento / Anexo (PDF, Imagem ou Documento da Proposta)
@@ -626,7 +923,6 @@ export default function OrcamentosExternos() {
                 />
               </div>
 
-              {/* Observações / Condições Comerciais */}
               <div>
                 <label className="text-[10px] font-black text-slate-400 uppercase block mb-1">
                   Observações / Condições Comerciais e de Pagamento
@@ -635,7 +931,7 @@ export default function OrcamentosExternos() {
                   rows={2}
                   value={observacoes}
                   onChange={e => setObservacoes(e.target.value)}
-                  placeholder="Ex: Pagamento 50% de entrada e 50% na conclusão; prazo de entrega de 10 dias úteis..."
+                  placeholder="Ex: Pagamento 50% de entrada e 50% na conclusão..."
                   className="w-full p-2.5 border border-slate-200 rounded-xl text-xs resize-none outline-none focus:border-blue-500"
                 />
               </div>

@@ -1069,6 +1069,79 @@ const Chamados = ({ user: userProp }) => {
                       )}
                     </div>
 
+                    {/* INDICATIVO DE NOTA FISCAL VINCULADA */}
+                    {!isUsuarioComum && chamadoSelecionado.notas_fiscais?.length > 0 && (
+                      <div className="bg-white rounded-2xl shadow-sm p-4 border border-blue-200/80 space-y-2.5">
+                        <h4 className="text-[11px] font-black text-blue-900 uppercase tracking-wider flex items-center justify-between border-b border-slate-100 pb-2">
+                          <span className="flex items-center gap-1.5">
+                            <span>🧾</span> Nota Fiscal Vinculada ({chamadoSelecionado.notas_fiscais.length})
+                          </span>
+                          <Link
+                            to="/notas-fiscais"
+                            className="text-[9px] font-black text-blue-600 hover:underline uppercase"
+                          >
+                            Ver Fiscal ↗
+                          </Link>
+                        </h4>
+
+                        <div className="space-y-2">
+                          {chamadoSelecionado.notas_fiscais.map((nf) => (
+                            <div
+                              key={nf.id}
+                              className="p-2.5 bg-blue-50/50 rounded-xl border border-blue-100 flex items-center justify-between gap-2 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-black text-slate-800">
+                                    NF #{nf.numero_nf}{nf.serie ? ` (${nf.serie})` : ''}
+                                  </span>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[8px] font-black uppercase ${
+                                      nf.status === 'Paga'
+                                        ? 'bg-emerald-100 text-emerald-700'
+                                        : nf.status === 'Cancelada'
+                                        ? 'bg-rose-100 text-rose-700'
+                                        : 'bg-amber-100 text-amber-700'
+                                    }`}
+                                  >
+                                    {nf.status || 'Pendente'}
+                                  </span>
+                                </div>
+                                <p className="text-[10px] font-bold text-slate-500 truncate mt-0.5">
+                                  {nf.fornecedor_nome || 'Fornecedor não informado'}
+                                </p>
+                                <p className="text-[10px] font-mono font-black text-emerald-700 mt-0.5">
+                                  R$ {Number(nf.valor_total || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                </p>
+                              </div>
+
+                              <div className="flex flex-col gap-1 shrink-0">
+                                {nf.url_danfe && (
+                                  <button
+                                    type="button"
+                                    onClick={() => abrirVisualizadorInterno(nf.url_danfe, `DANFE NF #${nf.numero_nf}`, 'pdf')}
+                                    className="px-2 py-1 bg-purple-100 hover:bg-purple-600 text-purple-700 hover:text-white rounded-lg text-[9px] font-black uppercase transition-colors"
+                                  >
+                                    DANFE
+                                  </button>
+                                )}
+                                {nf.url_xml && (
+                                  <a
+                                    href={`${BASE_URL}${nf.url_xml}`}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="px-2 py-1 bg-blue-100 hover:bg-blue-600 text-blue-700 hover:text-white rounded-lg text-[9px] font-black uppercase text-center transition-colors"
+                                  >
+                                    XML
+                                  </a>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
                     <div className="bg-white rounded-2xl shadow-sm p-4 border border-slate-200/70 space-y-3">
                       <h4 className="text-[11px] font-black text-slate-800 uppercase tracking-wider flex items-center gap-1.5 border-b pb-2">
                         <span>📷</span> Evidências Fotográficas

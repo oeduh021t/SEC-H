@@ -1062,7 +1062,34 @@ app.get('/api/chamados/:id', permitirApenas(['admin', 'coordenador', 'tecnico', 
             db.query(queryItens, [id], (errItens, items) => {
                 if (errItens) return res.status(500).json({ error: errItens.message });
                 chamado.itens_vinculados = items || [];
-                res.json(chamado);
+
+                // 🧾 Notas Fiscais vinculadas diretamente ao chamado ou via solicitação de compra
+                const queryNotas = `
+                    SELECT DISTINCT
+                        nf.id,
+                        nf.numero_nf,
+                        nf.serie,
+                        nf.valor_total,
+                        nf.status,
+                        nf.data_emissao,
+                        nf.url_danfe,
+                        nf.url_xml,
+                        f.nome_fantasia AS fornecedor_nome
+                    FROM notas_fiscais nf
+                    LEFT JOIN fornecedores f ON nf.fornecedor_id = f.id
+                    LEFT JOIN solicitacoes_compra sc ON sc.nota_fiscal_id = nf.id
+                    WHERE nf.chamado_id = ? OR sc.chamado_id = ?
+                    ORDER BY nf.data_emissao DESC
+                `;
+                db.query(queryNotas, [id, id], (errNotas, notasVinculadas) => {
+                    if (errNotas) {
+                        console.error("⚠️ Alerta ao buscar notas vinculadas ao chamado:", errNotas.message);
+                        chamado.notas_fiscais = [];
+                    } else {
+                        chamado.notas_fiscais = notasVinculadas || [];
+                    }
+                    res.json(chamado);
+                });
             });
         });
     });
@@ -2152,8 +2179,65 @@ app.patch('/api/equipamentos/:id/parametros-calibracao', permitirApenas(['admin'
 });
 
 // -------------------------------------------------------------------------
-// ROTAS DE USUÁRIOS
+// ROTAS DE USUÁRIOS & AUTENTICAÇÃO
 // -------------------------------------------------------------------------
+
+app.post('/api/login', (req, res) => {
+    const { login, senha } = req.body;
+    const query = "SELECT * FROM usuarios WHERE LOWER(login) = LOWER(?) LIMIT 1";
+
+    db.query(query, [login], async (err, results) => {
+        if (err) return res.status(500).json({ error: "Erro no banco" });
+        if (results.length === 0) return res.status(401).json({ error: "Usuário não encontrado" });
+
+        const user = results[0];
+
+        if (user.ativo === 0 || user.ativo === false) {
+            return res.status(403).json({ error: "Este usuário foi desativado. Contate o administrador do sistema." });
+        }
+
+        const senhaCorreta = await bcrypt.compare(senha, user.senha);
+
+        if (senhaCorreta) {
+            res.json({ id: user.id, nome: user.nome, nivel: user.nivel });
+        } else {
+            res.status(401).json({ error: "Senha incorreta" });
+        }
+    });
+});
+
+app.patch('/api/usuarios/alterar-senha', permitirApenas(['admin', 'coordenador', 'tecnico', 'usuario']), async (req, res) => {
+    const { id, senhaAtual, novaSenha } = req.body;
+
+    if (!id || !senhaAtual || !novaSenha) {
+        return res.status(400).json({ error: "Preencha todos os campos." });
+    }
+
+    db.query("SELECT senha, ativo FROM usuarios WHERE id = ?", [id], async (err, results) => {
+        if (err || results.length === 0) return res.status(500).json({ error: "Usuário não encontrado." });
+
+        const user = results[0];
+
+        if (user.ativo === 0 || user.ativo === false) {
+            return res.status(403).json({ error: "Usuário desativado." });
+        }
+
+        try {
+            const senhaOk = await bcrypt.compare(senhaAtual, user.senha);
+            if (!senhaOk) {
+                return res.status(401).json({ error: "A senha atual está incorreta." });
+            }
+
+            const novoHash = await bcrypt.hash(novaSenha, saltRounds);
+            db.query("UPDATE usuarios SET senha = ? WHERE id = ?", [novoHash, id], (err) => {
+                if (err) return res.status(500).json({ error: "Erro ao salvar nova senha." });
+                res.json({ message: "Senha alterada com sucesso!" });
+            });
+        } catch (e) {
+            res.status(500).json({ error: "Erro interno no servidor." });
+        }
+    });
+});
 
 // Liberado para coordenador e tecnico também poderem listar colaboradores no módulo de EPIs
 app.get('/api/usuarios', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
@@ -2220,7 +2304,7 @@ app.delete('/api/usuarios/:id', permitirApenas(['admin']), (req, res) => {
     });
 });
 
-// Nova rota para reativar usuário desativado
+// Rota para reativar usuário desativado
 app.patch('/api/usuarios/:id/reativar', permitirApenas(['admin']), (req, res) => {
     const { id } = req.params;
     db.query("UPDATE usuarios SET ativo = 1 WHERE id = ?", [id], (err) => {
@@ -3606,31 +3690,42 @@ app.delete('/api/estoque/:id', permitirApenas(['admin', 'coordenador']), (req, r
 });
 
 // -------------------------------------------------------------------------
-// NOTAS FISCAIS E BOLETOS (LISTAGEM, BUSCA E CRONOGRAMAS)
+// NOTAS FISCAIS E BOLETOS (LISTAGEM, BUSCA, RASTREABILIDADE E MEIO PAGTO)
 // -------------------------------------------------------------------------
 
-// 1. Listagem principal com contadores e alertas financeiros
+// 1. Listagem principal com contadores, alertas financeiros e meio de pagamento
 app.get('/api/notas-fiscais', permitirApenas(['admin', 'coordenador']), (req, res) => {
     const query = `
         SELECT 
             nf.*, 
-            f.nome_fantasia as fornecedor_nome,
-            sc.id as solicitacao_compra_id,
-            COALESCE(nf.chamado_id, sc.chamado_id) as os_vinculada_id,
-            c.titulo as os_titulo,
+            f.nome_fantasia AS fornecedor_nome,
+            fp.nome AS forma_pagamento_nome,
+            fp.tipo AS forma_pagamento_tipo,
+            fp.ultimos_digitos AS forma_pagamento_digitos,
+            COALESCE(nf.solicitacao_compra_id, sc.id) AS solicitacao_compra_id,
+            COALESCE(nf.chamado_id, sc.chamado_id) AS os_vinculada_id,
+            c.titulo AS os_titulo,
+            COALESCE(s.nome, s_sc.nome) AS setor_nome,
+            COALESCE(e.nome, e_sc.nome) AS equipamento_nome,
+            COALESCE(e.patrimonio, e_sc.patrimonio) AS equipamento_patrimonio,
             oe.codigo_orcamento,
-            COUNT(b.id) as total_boletos,
-            SUM(CASE WHEN b.status_pagamento != 'Pago' AND b.data_vencimento < CURDATE() THEN 1 ELSE 0 END) as boletos_atrasados,
-            SUM(CASE WHEN b.status_pagamento != 'Pago' AND b.data_vencimento BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 5 DAY) THEN 1 ELSE 0 END) as boletos_vencendo_breve,
-            MIN(CASE WHEN b.status_pagamento != 'Pago' THEN b.data_vencimento ELSE NULL END) as proximo_vencimento
+            COUNT(b.id) AS total_boletos,
+            SUM(CASE WHEN b.status_pagamento != 'Pago' AND b.data_vencimento < CURDATE() THEN 1 ELSE 0 END) AS boletos_atrasados,
+            SUM(CASE WHEN b.status_pagamento != 'Pago' AND b.data_vencimento BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 5 DAY) THEN 1 ELSE 0 END) AS boletos_vencendo_breve,
+            MIN(CASE WHEN b.status_pagamento != 'Pago' THEN b.data_vencimento ELSE NULL END) AS proximo_vencimento
         FROM notas_fiscais nf
         JOIN fornecedores f ON nf.fornecedor_id = f.id
-        LEFT JOIN boletos b ON b.nota_fiscal_id = nf.id
-        LEFT JOIN solicitacoes_compra sc ON sc.nota_fiscal_id = nf.id
+        LEFT JOIN formas_pagamento fp ON nf.forma_pagamento_id = fp.id
+        LEFT JOIN solicitacoes_compra sc ON COALESCE(nf.solicitacao_compra_id, (SELECT id FROM solicitacoes_compra WHERE nota_fiscal_id = nf.id LIMIT 1)) = sc.id
         LEFT JOIN chamados c ON COALESCE(nf.chamado_id, sc.chamado_id) = c.id
+        LEFT JOIN setores s ON nf.setor_id = s.id
+        LEFT JOIN setores s_sc ON sc.setor_id = s_sc.id
+        LEFT JOIN equipamentos e ON nf.equipamento_id = e.id
+        LEFT JOIN equipamentos e_sc ON sc.equipamento_id = e_sc.id
         LEFT JOIN orcamentos_externos oe ON sc.orcamento_externo_id = oe.id
+        LEFT JOIN boletos b ON b.nota_fiscal_id = nf.id
         GROUP BY nf.id
-        ORDER BY boletos_atrasados DESC, boletos_vencendo_breve DESC, nf.data_emissao DESC
+        ORDER BY boletos_atrasados DESC, boletos_vencendo_breve DESC, nf.data_emissao DESC, nf.id DESC
     `;
     db.query(query, (err, result) => {
         if (err) return res.status(500).json({ error: err.message });
@@ -3641,27 +3736,37 @@ app.get('/api/notas-fiscais', permitirApenas(['admin', 'coordenador']), (req, re
 // 2. Consulta de duplicatas/boletos de uma nota específica
 app.get('/api/notas-fiscais/:id/boletos', permitirApenas(['admin', 'coordenador']), (req, res) => {
     const { id } = req.params;
-    const query = `SELECT * FROM boletos WHERE nota_fiscal_id = ? ORDER BY data_vencimento ASC`;
-    
+    const query = `
+        SELECT b.*, fp.nome AS forma_pagamento_nome, fp.tipo AS forma_pagamento_tipo
+        FROM boletos b
+        LEFT JOIN formas_pagamento fp ON b.forma_pagamento_id = fp.id
+        WHERE b.nota_fiscal_id = ?
+        ORDER BY b.data_vencimento ASC
+    `;
     db.query(query, [id], (err, result) => {
         if (err) return res.status(500).json({ error: err.message });
         res.json(result || []);
     });
 });
 
-// 3. Cadastro completo: Nota Fiscal, Estoque, Entradas e Boletos (Transação Atômica)
+// 3. Cadastro completo: Nota Fiscal, OC, OS/Setor/Ativo, Meio de Pagamento, Estoque e Boletos
 app.post('/api/notas-fiscais', permitirApenas(['admin', 'coordenador']), uploadDocumento.fields([
     { name: 'xml', maxCount: 1 },
     { name: 'danfe', maxCount: 1 }
 ]), (req, res) => {
-    const { 
-        numero_nf, serie, chave_acesso, fornecedor_id, 
-        data_emissao, data_recebimento, valor_total, descricao, 
-        status,
-        itens, boletos, solicitacao_compra_id, chamado_id 
+    const {
+        numero_nf, serie, chave_acesso, fornecedor_id,
+        data_emissao, data_recebimento, valor_total, descricao,
+        status, itens, boletos, solicitacao_compra_id, chamado_id,
+        setor_id, equipamento_id, forma_pagamento_id, parcelas
     } = req.body;
 
+    const v_solicitacao = solicitacao_compra_id && solicitacao_compra_id !== "" && solicitacao_compra_id !== "null" ? Number(solicitacao_compra_id) : null;
     const v_chamado = chamado_id && chamado_id !== "" && chamado_id !== "null" ? Number(chamado_id) : null;
+    const v_setor = setor_id && setor_id !== "" && setor_id !== "null" ? Number(setor_id) : null;
+    const v_equip = equipamento_id && equipamento_id !== "" && equipamento_id !== "null" ? Number(equipamento_id) : null;
+    const v_fp = forma_pagamento_id && forma_pagamento_id !== "" && forma_pagamento_id !== "null" ? Number(forma_pagamento_id) : null;
+    const v_parcelas = parcelas ? Math.max(1, Number(parcelas)) : 1;
     const v_valor = valor_total !== undefined && valor_total !== null && valor_total !== '' ? Number(valor_total) : 0.00;
     const v_status = status || 'Pendente';
 
@@ -3670,97 +3775,120 @@ app.post('/api/notas-fiscais', permitirApenas(['admin', 'coordenador']), uploadD
 
     let listaItens = [];
     if (itens) {
-        try {
-            listaItens = typeof itens === 'string' ? JSON.parse(itens) : itens;
-        } catch (e) {
-            console.error("Erro no JSON.parse dos itens da NF:", e);
-            listaItens = [];
-        }
+        try { listaItens = typeof itens === 'string' ? JSON.parse(itens) : itens; } catch { listaItens = []; }
     }
 
     let listaBoletos = [];
     if (boletos) {
-        try {
-            listaBoletos = typeof boletos === 'string' ? JSON.parse(boletos) : boletos;
-        } catch (e) {
-            console.error("Erro no JSON.parse dos boletos da NF:", e);
-            listaBoletos = [];
-        }
+        try { listaBoletos = typeof boletos === 'string' ? JSON.parse(boletos) : boletos; } catch { listaBoletos = []; }
     }
 
     db.beginTransaction((err, conn) => {
         if (err) return res.status(500).json({ error: err.message });
 
         const queryNF = `
-            INSERT INTO notas_fiscais (numero_nf, serie, chave_acesso, fornecedor_id, chamado_id, data_emissao, data_recebimento, valor_total, descricao, status, url_xml, url_danfe)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO notas_fiscais 
+            (numero_nf, serie, chave_acesso, fornecedor_id, solicitacao_compra_id, chamado_id, setor_id, equipamento_id, data_emissao, data_recebimento, valor_total, forma_pagamento_id, parcelas, descricao, status, url_xml, url_danfe)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `;
         const valuesNF = [
-            numero_nf, 
-            serie || null, 
-            chave_acesso || null, 
+            numero_nf,
+            serie || null,
+            chave_acesso || null,
             Number(fornecedor_id),
+            v_solicitacao,
             v_chamado,
-            data_emissao, 
-            data_recebimento || null, 
-            v_valor, 
-            descricao || null, 
+            v_setor,
+            v_equip,
+            data_emissao,
+            data_recebimento || null,
+            v_valor,
+            v_fp,
+            v_parcelas,
+            descricao || null,
             v_status,
-            url_xml, 
+            url_xml,
             url_danfe
         ];
 
         conn.query(queryNF, valuesNF, (errNF, resultNF) => {
             if (errNF) {
-                return conn.rollback(() => {
-                    conn.release();
-                    console.error("❌ Erro ao inserir nota fiscal:", errNF.message);
-                    res.status(500).json({ error: errNF.message });
-                });
+                return conn.rollback(() => { conn.release(); res.status(500).json({ error: errNF.message }); });
             }
 
             const notaFiscalId = resultNF.insertId;
 
-            // Passo 1: Vinculação com Solicitação de Compra
-            const tratarSolicitacao = (callbackPasso1) => {
-                if (solicitacao_compra_id && solicitacao_compra_id !== "" && solicitacao_compra_id !== "null") {
-                    const qUpSol = `UPDATE solicitacoes_compra SET status = 'Entregue', nota_fiscal_id = ? WHERE id = ?`;
-                    conn.query(qUpSol, [notaFiscalId, Number(solicitacao_compra_id)], (errUp) => {
-                        if (errUp) console.error("⚠️ Alerta ao atualizar solicitacao de compra:", errUp.message);
-                        callbackPasso1();
-                    });
-                } else {
-                    callbackPasso1();
+            // Passo 1: Atualiza Ordem de Compra + apropria custo na OS e no Prontuário do Equipamento
+            const tratarVinculosRastreabilidade = (callbackPasso1) => {
+                const tarefas = [];
+
+                if (v_solicitacao) {
+                    tarefas.push(new Promise((resolve) => {
+                        conn.query(
+                            `UPDATE solicitacoes_compra 
+                             SET status = 'Entregue',
+                                 nota_fiscal_id = ?,
+                                 nota_fiscal_numero = ?,
+                                 valor_real = IF(? > 0, ?, valor_real),
+                                 forma_pagamento_id = COALESCE(?, forma_pagamento_id),
+                                 parcelas = ?
+                             WHERE id = ?`,
+                            [notaFiscalId, numero_nf, v_valor, v_valor, v_fp, v_parcelas, v_solicitacao],
+                            () => resolve()
+                        );
+                    }));
                 }
+
+                if (v_chamado) {
+                    tarefas.push(new Promise((resolve) => {
+                        conn.query(
+                            `UPDATE chamados 
+                             SET custo_servico = GREATEST(COALESCE(custo_servico, 0), ?),
+                                 fornecedor_id = COALESCE(?, fornecedor_id),
+                                 nf_referencia = ?
+                             WHERE id = ?`,
+                            [v_valor, Number(fornecedor_id), numero_nf, v_chamado],
+                            () => {
+                                const msgLog = `[🧾 VÍNCULO FISCAL] Nota Fiscal #${numero_nf} lançada (${v_status}) no valor de R$ ${v_valor.toFixed(2)}${v_solicitacao ? ` (Ref. OC #${v_solicitacao})` : ''}.`;
+                                conn.query(
+                                    `INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro)
+                                     VALUES (?, 'Fiscal / Compras', ?, 'Em Atendimento', NOW())`,
+                                    [v_chamado, msgLog],
+                                    () => resolve()
+                                );
+                            }
+                        );
+                    }));
+                }
+
+                if (v_equip && v_valor > 0) {
+                    tarefas.push(new Promise((resolve) => {
+                        const logEquip = `[🧾 CUSTO FISCAL APROPRIADO] Nota Fiscal #${numero_nf} vinculada ao ativo (R$ ${v_valor.toFixed(2)}).`;
+                        conn.query(
+                            `INSERT INTO equipamentos_historico (equipamento_id, status_anterior, status_novo, descricao_log, tecnico_nome, data_movimentacao)
+                             VALUES (?, 'Ativo', 'Ativo', ?, 'Fiscal / Compras', NOW())`,
+                            [v_equip, logEquip],
+                            () => resolve()
+                        );
+                    }));
+                }
+
+                Promise.all(tarefas).then(() => callbackPasso1());
             };
 
-            // Passo 1.5: Histórico na OS caso vinculada diretamente no cadastro
-            const tratarHistoricoChamado = (callbackChamado) => {
-                if (!v_chamado) return callbackChamado();
-
-                const msgLog = `[🧾 VÍNCULO FISCAL] Nota Fiscal #${numero_nf} lançada e vinculada a esta OS. Status: ${v_status} | Valor: R$ ${v_valor.toFixed(2)}.`;
-                const qHist = `
-                    INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro)
-                    VALUES (?, 'Sistema / Faturamento', ?, 'Em Atendimento', NOW())
-                `;
-                conn.query(qHist, [v_chamado, msgLog], (errHist) => {
-                    if (errHist) console.error("⚠️ Alerta ao gerar log na OS:", errHist.message);
-                    callbackChamado();
-                });
-            };
-
-            // Passo 2: Gravação de Boletos em Lote
+            // Passo 2: Gravação de Boletos em Lote (herdando forma_pagamento_id)
             const tratarBoletos = (callbackPasso2) => {
                 if (!listaBoletos || !Array.isArray(listaBoletos) || listaBoletos.length === 0) {
                     return callbackPasso2();
                 }
 
                 const queryBoleto = `
-                    INSERT INTO boletos (nota_fiscal_id, parcela, codigo_barras, linha_digitavel, valor_boleto, data_vencimento, url_boleto_pdf)
+                    INSERT INTO boletos (nota_fiscal_id, forma_pagamento_id, parcela, codigo_barras, linha_digitavel, valor_boleto, data_vencimento, url_boleto_pdf)
                     VALUES ?
                 `;
                 const valoresBoletos = listaBoletos.map(b => [
                     notaFiscalId,
+                    v_fp,
                     b.parcela || '1/1',
                     b.codigo_barras || null,
                     b.linha_digitavel || null,
@@ -3769,111 +3897,94 @@ app.post('/api/notas-fiscais', permitirApenas(['admin', 'coordenador']), uploadD
                     null
                 ]);
 
-                conn.query(queryBoleto, [valoresBoletos], (errBol) => {
-                    if (errBol) {
-                        console.error("⚠️ Alerta ao inserir duplicatas do lote fiscal:", errBol.message);
-                    }
-                    callbackPasso2();
-                });
+                conn.query(queryBoleto, [valoresBoletos], () => callbackPasso2());
             };
 
-            // Passo 3: Processamento dos Itens de Estoque e Commit Final
-            tratarSolicitacao(() => {
-                tratarHistoricoChamado(() => {
-                    tratarBoletos(() => {
-                        if (!listaItens || !Array.isArray(listaItens) || listaItens.length === 0) {
+            // Passo 3: Processamento dos Itens de Estoque
+            tratarVinculosRastreabilidade(() => {
+                tratarBoletos(() => {
+                    if (!listaItens || !Array.isArray(listaItens) || listaItens.length === 0) {
+                        return conn.commit((errCommit) => {
+                            if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
+                            conn.release();
+                            return res.status(201).json({ message: "Nota Fiscal, vínculos e rateio cadastrados com sucesso!", id: notaFiscalId });
+                        });
+                    }
+
+                    let index = 0;
+                    const processarProximoItemNF = () => {
+                        if (index >= listaItens.length) {
                             return conn.commit((errCommit) => {
-                                if (errCommit) {
-                                    return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
-                                }
+                                if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
                                 conn.release();
-                                return res.status(201).json({ message: "Nota Fiscal cadastrada com sucesso!", id: notaFiscalId });
+                                return res.status(201).json({ message: "Nota Fiscal, itens, estoque e títulos lançados com sucesso! 📦🧾", id: notaFiscalId });
                             });
                         }
 
-                        let index = 0;
-                        const processarProximoItemNF = () => {
-                            if (index >= listaItens.length) {
-                                return conn.commit((errCommit) => {
-                                    if (errCommit) {
-                                        return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
-                                    }
-                                    conn.release();
-                                    return res.status(201).json({ message: "Nota Fiscal, itens, estoque e títulos lançados com sucesso! 📦🧾", id: notaFiscalId });
-                                });
-                            }
+                        const item = listaItens[index];
+                        const qtd = Number(item.quantidade || 0);
+                        const vUnit = Number(item.valor_unitario || 0);
 
-                            const item = listaItens[index];
-                            const qtd = Number(item.quantidade || 0);
-                            const vUnit = Number(item.valor_unitario || 0);
+                        if (qtd <= 0) {
+                            index++;
+                            return processarProximoItemNF();
+                        }
 
-                            if (qtd <= 0) {
+                        const registrarHistoricoEntrada = (finalItemId) => {
+                            const qEntrada = `
+                                INSERT INTO itens_estoque_entradas (item_id, nota_fiscal_id, quantidade, valor_unitario, num_nota, data_entrada)
+                                VALUES (?, ?, ?, ?, ?, NOW())
+                            `;
+                            conn.query(qEntrada, [finalItemId, notaFiscalId, qtd, vUnit, numero_nf], (errEnt) => {
+                                if (errEnt) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errEnt.message }); });
                                 index++;
-                                return processarProximoItemNF();
-                            }
-
-                            const registrarHistoricoEntrada = (finalItemId) => {
-                                const qEntrada = `
-                                    INSERT INTO itens_estoque_entradas (item_id, nota_fiscal_id, quantidade, valor_unitario, num_nota, data_entrada)
-                                    VALUES (?, ?, ?, ?, ?, NOW())
-                                `;
-                                conn.query(qEntrada, [finalItemId, notaFiscalId, qtd, vUnit, numero_nf], (errEnt) => {
-                                    if (errEnt) {
-                                        return conn.rollback(() => { conn.release(); res.status(500).json({ error: errEnt.message }); });
-                                    }
-                                    index++;
-                                    processarProximoItemNF();
-                                });
-                            };
-
-                            if (item.item_id) {
-                                const qUpdate = `
-                                    UPDATE itens_estoque 
-                                    SET quantidade = quantidade + ?, 
-                                        valor_unitario = IF(? > 0, ?, valor_unitario),
-                                        data_atualizacao = NOW()
-                                    WHERE id = ?
-                                `;
-                                conn.query(qUpdate, [qtd, vUnit, vUnit, Number(item.item_id)], (errUp) => {
-                                    if (errUp) {
-                                        return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUp.message }); });
-                                    }
-                                    registrarHistoricoEntrada(Number(item.item_id));
-                                });
-                            } else {
-                                const nomeInsumo = (item.nome || 'Novo Insumo').trim();
-                                const refInsumo = item.referencia && item.referencia.trim() !== '' ? item.referencia.trim() : null;
-                                const localEstoqueId = item.local_estoque_id ? Number(item.local_estoque_id) : null;
-
-                                const qInsert = `
-                                    INSERT INTO itens_estoque (nome, referencia, quantidade, valor_unitario, local_estoque_id, data_cadastro, data_atualizacao)
-                                    VALUES (?, ?, ?, ?, ?, NOW(), NOW())
-                                `;
-                                conn.query(qInsert, [nomeInsumo, refInsumo, qtd, vUnit, localEstoqueId], (errIns, resIns) => {
-                                    if (errIns) {
-                                        return conn.rollback(() => { conn.release(); res.status(500).json({ error: errIns.message }); });
-                                    }
-                                    registrarHistoricoEntrada(resIns.insertId);
-                                });
-                            }
+                                processarProximoItemNF();
+                            });
                         };
 
-                        processarProximoItemNF();
-                    });
+                        if (item.item_id) {
+                            const qUpdate = `
+                                UPDATE itens_estoque 
+                                SET quantidade = quantidade + ?, 
+                                    valor_unitario = IF(? > 0, ?, valor_unitario),
+                                    data_atualizacao = NOW()
+                                WHERE id = ?
+                            `;
+                            conn.query(qUpdate, [qtd, vUnit, vUnit, Number(item.item_id)], (errUp) => {
+                                if (errUp) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUp.message }); });
+                                registrarHistoricoEntrada(Number(item.item_id));
+                            });
+                        } else {
+                            const nomeInsumo = (item.nome || 'Novo Insumo').trim();
+                            const refInsumo = item.referencia && item.referencia.trim() !== '' ? item.referencia.trim() : null;
+                            const localEstoqueId = item.local_estoque_id ? Number(item.local_estoque_id) : null;
+
+                            const qInsert = `
+                                INSERT INTO itens_estoque (nome, referencia, quantidade, valor_unitario, local_estoque_id, data_cadastro, data_atualizacao)
+                                VALUES (?, ?, ?, ?, ?, NOW(), NOW())
+                            `;
+                            conn.query(qInsert, [nomeInsumo, refInsumo, qtd, vUnit, localEstoqueId], (errIns, resIns) => {
+                                if (errIns) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errIns.message }); });
+                                registrarHistoricoEntrada(resIns.insertId);
+                            });
+                        }
+                    };
+
+                    processarProximoItemNF();
                 });
             });
         });
     });
 });
 
-// 4. Atualizar dados e vínculos de Nota Fiscal existente (pós-lançamento)
+// 4. Atualizar dados, meio de pagamento e vínculos de Nota Fiscal existente (Única rota PUT)
 app.put('/api/notas-fiscais/:id', permitirApenas(['admin', 'coordenador']), (req, res) => {
     const { id } = req.params;
-    const { 
-        numero_nf, serie, chave_acesso, fornecedor_id, 
-        data_emissao, data_recebimento, valor_total, descricao, 
-        status,
-        solicitacao_compra_id, chamado_id 
+    const {
+        numero_nf, serie, chave_acesso, fornecedor_id,
+        data_emissao, data_recebimento, valor_total, descricao,
+        status, solicitacao_compra_id, chamado_id,
+        setor_id, equipamento_id, forma_pagamento_id, parcelas
     } = req.body;
 
     const v_fornecedor = fornecedor_id ? Number(fornecedor_id) : null;
@@ -3881,6 +3992,10 @@ app.put('/api/notas-fiscais/:id', permitirApenas(['admin', 'coordenador']), (req
     const v_status = status || 'Pendente';
     const v_solicitacao = solicitacao_compra_id && solicitacao_compra_id !== "" && solicitacao_compra_id !== "null" ? Number(solicitacao_compra_id) : null;
     const v_chamado = chamado_id && chamado_id !== "" && chamado_id !== "null" ? Number(chamado_id) : null;
+    const v_setor = setor_id && setor_id !== "" && setor_id !== "null" ? Number(setor_id) : null;
+    const v_equip = equipamento_id && equipamento_id !== "" && equipamento_id !== "null" ? Number(equipamento_id) : null;
+    const v_fp = forma_pagamento_id && forma_pagamento_id !== "" && forma_pagamento_id !== "null" ? Number(forma_pagamento_id) : null;
+    const v_parcelas = parcelas ? Math.max(1, Number(parcelas)) : 1;
 
     db.beginTransaction((err, conn) => {
         if (err) return res.status(500).json({ error: err.message });
@@ -3891,81 +4006,139 @@ app.put('/api/notas-fiscais/:id', permitirApenas(['admin', 'coordenador']), (req
                 serie = ?, 
                 chave_acesso = ?, 
                 fornecedor_id = ?, 
+                solicitacao_compra_id = ?,
                 chamado_id = ?,
+                setor_id = ?,
+                equipamento_id = ?,
                 data_emissao = ?, 
                 data_recebimento = ?, 
                 valor_total = ?, 
+                forma_pagamento_id = ?,
+                parcelas = ?,
                 status = ?,
                 descricao = ?
             WHERE id = ?
         `;
         const valuesUpdate = [
-            numero_nf,
-            serie || null,
-            chave_acesso || null,
-            v_fornecedor,
-            v_chamado,
-            data_emissao,
-            data_recebimento || null,
-            v_valor,
-            v_status,
-            descricao || null,
-            id
+            numero_nf, serie || null, chave_acesso || null, v_fornecedor,
+            v_solicitacao, v_chamado, v_setor, v_equip,
+            data_emissao, data_recebimento || null, v_valor, v_fp, v_parcelas,
+            v_status, descricao || null, id
         ];
 
         conn.query(queryUpdate, valuesUpdate, (errUp) => {
             if (errUp) {
-                return conn.rollback(() => {
-                    conn.release();
-                    console.error("❌ Erro ao atualizar nota fiscal:", errUp.message);
-                    res.status(500).json({ error: errUp.message });
-                });
+                return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUp.message }); });
             }
 
-            const queryLimpaSolicitacao = `UPDATE solicitacoes_compra SET nota_fiscal_id = NULL WHERE nota_fiscal_id = ?`;
-            conn.query(queryLimpaSolicitacao, [id], (errLimpa) => {
+            conn.query(`UPDATE solicitacoes_compra SET nota_fiscal_id = NULL WHERE nota_fiscal_id = ?`, [id], (errLimpa) => {
                 if (errLimpa) {
                     return conn.rollback(() => { conn.release(); res.status(500).json({ error: errLimpa.message }); });
                 }
 
-                const associarSolicitacao = (proximoPasso) => {
-                    if (v_solicitacao) {
-                        const queryAssocia = `UPDATE solicitacoes_compra SET nota_fiscal_id = ?, status = 'Entregue' WHERE id = ?`;
-                        conn.query(queryAssocia, [id, v_solicitacao], (errAssoc) => {
-                            if (errAssoc) console.error("⚠️ Alerta ao reassociar compra:", errAssoc.message);
-                            proximoPasso();
-                        });
-                    } else {
-                        proximoPasso();
-                    }
-                };
+                if (v_solicitacao) {
+                    conn.query(
+                        `UPDATE solicitacoes_compra SET nota_fiscal_id = ?, nota_fiscal_numero = ?, status = 'Entregue', forma_pagamento_id = COALESCE(?, forma_pagamento_id) WHERE id = ?`,
+                        [id, numero_nf, v_fp, v_solicitacao]
+                    );
+                }
 
-                associarSolicitacao(() => {
-                    if (v_chamado) {
-                        const msgLog = `[🧾 VÍNCULO FISCAL ATUALIZADO] Nota Fiscal #${numero_nf} vinculada a esta OS. Status: ${v_status} | Valor: R$ ${v_valor.toFixed(2)}.`;
-                        const qHist = `
-                            INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro)
-                            VALUES (?, 'Sistema / Faturamento', ?, 'Em Atendimento', NOW())
-                        `;
-                        conn.query(qHist, [v_chamado, msgLog], (errHist) => {
-                            if (errHist) console.error("⚠️ Alerta ao gerar log na OS:", errHist.message);
+                if (v_chamado) {
+                    conn.query(
+                        `UPDATE chamados SET custo_servico = GREATEST(COALESCE(custo_servico, 0), ?), nf_referencia = ? WHERE id = ?`,
+                        [v_valor, numero_nf, v_chamado]
+                    );
+                    const msgLog = `[🧾 VÍNCULO FISCAL ATUALIZADO] Nota Fiscal #${numero_nf} vinculada a esta OS. Status: ${v_status} | Valor: R$ ${v_valor.toFixed(2)}.`;
+                    conn.query(
+                        `INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro)
+                         VALUES (?, 'Sistema / Faturamento', ?, 'Em Atendimento', NOW())`,
+                        [v_chamado, msgLog]
+                    );
+                }
 
-                            conn.commit((errCommit) => {
-                                if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
-                                conn.release();
-                                res.json({ message: "Nota Fiscal e vínculos atualizados com sucesso! 📝✅" });
-                            });
-                        });
-                    } else {
-                        conn.commit((errCommit) => {
-                            if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
-                            conn.release();
-                            res.json({ message: "Nota Fiscal e vínculos atualizados com sucesso! 📝✅" });
-                        });
-                    }
+                conn.commit((errCommit) => {
+                    if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
+                    conn.release();
+                    res.json({ message: "Nota Fiscal, meio de pagamento e vínculos atualizados com sucesso! 📝✅" });
                 });
             });
         });
+    });
+});
+
+// 5. Anexar / Atualizar DANFE e XML em nota já existente
+app.patch('/api/notas-fiscais/:id/anexos', permitirApenas(['admin', 'coordenador']), uploadDocumento.fields([
+    { name: 'xml', maxCount: 1 },
+    { name: 'danfe', maxCount: 1 }
+]), (req, res) => {
+    const { id } = req.params;
+    const url_xml = req.files?.['xml']?.[0] ? `/uploads/${req.files['xml'][0].filename}` : null;
+    const url_danfe = req.files?.['danfe']?.[0] ? `/uploads/${req.files['danfe'][0].filename}` : null;
+
+    if (!url_xml && !url_danfe) {
+        return res.status(400).json({ error: "Nenhum arquivo enviado para anexo." });
+    }
+
+    const query = `
+        UPDATE notas_fiscais 
+        SET url_danfe = COALESCE(?, url_danfe),
+            url_xml = COALESCE(?, url_xml)
+        WHERE id = ?
+    `;
+
+    db.query(query, [url_danfe, url_xml, id], (err, result) => {
+        if (err) return res.status(500).json({ error: err.message });
+        if (result.affectedRows === 0) return res.status(404).json({ error: "Nota Fiscal não encontrada." });
+        res.json({ message: "Anexos vinculados à nota fiscal com sucesso! 📄✅", url_danfe, url_xml });
+    });
+});
+
+// 6. Cadastrar boleto avulso na nota
+app.post('/api/boletos', permitirApenas(['admin', 'coordenador']), uploadDocumento.single('boleto_pdf'), (req, res) => {
+    const { nota_fiscal_id, forma_pagamento_id, parcela, codigo_barras, linha_digitavel, valor_boleto, data_vencimento } = req.body;
+    const url_boleto_pdf = req.file ? `/uploads/${req.file.filename}` : null;
+    const v_fp = forma_pagamento_id && forma_pagamento_id !== "" ? Number(forma_pagamento_id) : null;
+
+    const query = `
+        INSERT INTO boletos (nota_fiscal_id, forma_pagamento_id, parcela, codigo_barras, linha_digitavel, valor_boleto, data_vencimento, url_boleto_pdf)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `;
+    const values = [Number(nota_fiscal_id), v_fp, parcela || '1/1', codigo_barras || null, linha_digitavel || null, Number(valor_boleto), data_vencimento, url_boleto_pdf];
+
+    db.query(query, values, (err, result) => {
+        if (err) return res.status(500).json({ error: err.message });
+        res.status(201).json({ message: "Boleto anexado com sucesso!", id: result.insertId });
+    });
+});
+
+// 7. Baixar / Quitar boleto (registrando também o meio de pagamento utilizado)
+app.patch('/api/boletos/:id/pagar', permitirApenas(['admin', 'coordenador']), uploadDocumento.single('comprovante_pdf'), (req, res) => {
+    const { id } = req.params;
+    const { data_pagamento, forma_pagamento_id } = req.body;
+    const url_comprovante_pdf = req.file ? `/uploads/${req.file.filename}` : null;
+    const v_fp = forma_pagamento_id && forma_pagamento_id !== "" ? Number(forma_pagamento_id) : null;
+
+    const query = `
+        UPDATE boletos 
+        SET status_pagamento = 'Pago',
+            data_pagamento = ?,
+            forma_pagamento_id = COALESCE(?, forma_pagamento_id),
+            url_comprovante_pdf = COALESCE(?, url_comprovante_pdf)
+        WHERE id = ?
+    `;
+
+    db.query(query, [data_pagamento || new Date().toISOString().split('T')[0], v_fp, url_comprovante_pdf, id], (err) => {
+        if (err) return res.status(500).json({ error: err.message });
+        res.json({ message: "Baixa de boleto processada com sucesso! 💰✅" });
+    });
+});
+
+// 8. Excluir Nota Fiscal
+app.delete('/api/notas-fiscais/:id', permitirApenas(['admin', 'coordenador']), (req, res) => {
+    const { id } = req.params;
+    db.query(`DELETE FROM notas_fiscais WHERE id = ?`, [id], (err) => {
+        if (err) return res.status(500).json({ error: err.message });
+        res.json({ message: "Nota Fiscal e seus boletos associados foram deletados!" });
     });
 });
 
@@ -4343,6 +4516,173 @@ app.delete('/api/fornecedores/:id', permitirApenas(['admin', 'coordenador']), (r
                 return res.json({ inativado: false, message: "Fornecedor removido permanentemente!" });
             });
         }
+    });
+});
+
+// =========================================================================
+// MÓDULO FISCAL: CADASTRO DE MEIOS DE PAGAMENTO & CONCILIAÇÃO POR CARTÃO/CONTA
+// =========================================================================
+
+// 1. Listar meios de pagamento (ativos por padrão, ou todos com ?todos=1)
+app.get('/api/formas-pagamento', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
+    const todos = req.query.todos === '1';
+    const sql = todos
+        ? "SELECT * FROM formas_pagamento ORDER BY ativo DESC, tipo ASC, nome ASC"
+        : "SELECT * FROM formas_pagamento WHERE ativo = 1 ORDER BY tipo ASC, nome ASC";
+
+    db.query(sql, (err, results) => {
+        if (err) return res.status(500).json({ error: err.message });
+        res.json(results || []);
+    });
+});
+
+// 2. Cadastrar novo meio de pagamento (Cartão XX, YY, ZZ, PIX, Dinheiro, Boleto)
+app.post('/api/formas-pagamento', permitirApenas(['admin', 'coordenador']), (req, res) => {
+    const { nome, tipo, ultimos_digitos, bandeira_banco, dia_fechamento, dia_vencimento, limite_mensal } = req.body;
+
+    if (!nome || !tipo) {
+        return res.status(400).json({ error: "Nome e tipo do meio de pagamento são obrigatórios." });
+    }
+
+    const sql = `
+        INSERT INTO formas_pagamento 
+        (nome, tipo, ultimos_digitos, bandeira_banco, dia_fechamento, dia_vencimento, limite_mensal, ativo)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+    `;
+    const values = [
+        nome.trim(),
+        tipo,
+        ultimos_digitos ? String(ultimos_digitos).trim() : null,
+        bandeira_banco ? String(bandeira_banco).trim() : null,
+        dia_fechamento ? Number(dia_fechamento) : null,
+        dia_vencimento ? Number(dia_vencimento) : null,
+        limite_mensal ? Number(limite_mensal) : null
+    ];
+
+    db.query(sql, values, (err, result) => {
+        if (err) return res.status(500).json({ error: err.message });
+        res.status(201).json({ message: "Meio de pagamento cadastrado com sucesso!", id: result.insertId });
+    });
+});
+
+// 3. Atualizar meio de pagamento
+app.put('/api/formas-pagamento/:id', permitirApenas(['admin', 'coordenador']), (req, res) => {
+    const { id } = req.params;
+    const { nome, tipo, ultimos_digitos, bandeira_banco, dia_fechamento, dia_vencimento, limite_mensal, ativo } = req.body;
+
+    const sql = `
+        UPDATE formas_pagamento
+        SET nome = ?, tipo = ?, ultimos_digitos = ?, bandeira_banco = ?,
+            dia_fechamento = ?, dia_vencimento = ?, limite_mensal = ?, ativo = ?
+        WHERE id = ?
+    `;
+    const values = [
+        nome.trim(),
+        tipo,
+        ultimos_digitos ? String(ultimos_digitos).trim() : null,
+        bandeira_banco ? String(bandeira_banco).trim() : null,
+        dia_fechamento ? Number(dia_fechamento) : null,
+        dia_vencimento ? Number(dia_vencimento) : null,
+        limite_mensal ? Number(limite_mensal) : null,
+        ativo !== undefined ? (ativo ? 1 : 0) : 1,
+        id
+    ];
+
+    db.query(sql, values, (err) => {
+        if (err) return res.status(500).json({ error: err.message });
+        res.json({ message: "Meio de pagamento atualizado!" });
+    });
+});
+
+// 4. Relatório Auditável por Período e Meio de Pagamento (Cartão XX, PIX, Boleto, Dinheiro)
+app.get('/api/fiscal/extrato-pagamento', permitirApenas(['admin', 'coordenador']), (req, res) => {
+    const { data_inicio, data_fim, forma_pagamento_id, tipo_pagamento } = req.query;
+
+    const inicio = data_inicio || new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().split('T')[0];
+    const fim = data_fim || new Date().toISOString().split('T')[0];
+
+    let filtroForma = '';
+    const params = [inicio, fim, inicio, fim];
+
+    if (forma_pagamento_id && forma_pagamento_id !== 'todos') {
+        filtroForma = ' AND fp.id = ?';
+        params.splice(2, 0, Number(forma_pagamento_id));
+        params.push(Number(forma_pagamento_id));
+    } else if (tipo_pagamento && tipo_pagamento !== 'todos') {
+        filtroForma = ' AND fp.tipo = ?';
+        params.splice(2, 0, tipo_pagamento);
+        params.push(tipo_pagamento);
+    }
+
+    const sql = `
+        SELECT * FROM (
+            SELECT 
+                CONVERT('Nota Fiscal' USING utf8mb4) COLLATE utf8mb4_unicode_ci AS origem,
+                nf.id AS registro_id,
+                CONVERT(CONCAT('NF #', nf.numero_nf) USING utf8mb4) COLLATE utf8mb4_unicode_ci AS documento,
+                nf.data_emissao AS data_evento,
+                nf.valor_total AS valor,
+                nf.parcelas,
+                CONVERT(COALESCE(nf.status, 'Pendente') USING utf8mb4) COLLATE utf8mb4_unicode_ci AS status_pagamento,
+                fp.id AS forma_pagamento_id,
+                CONVERT(fp.nome USING utf8mb4) COLLATE utf8mb4_unicode_ci AS forma_pagamento_nome,
+                CONVERT(fp.tipo USING utf8mb4) COLLATE utf8mb4_unicode_ci AS forma_pagamento_tipo,
+                CONVERT(COALESCE(fp.ultimos_digitos, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci AS ultimos_digitos,
+                CONVERT(COALESCE(f.nome_fantasia, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci AS fornecedor_nome,
+                sc.id AS ordem_compra_id,
+                COALESCE(nf.chamado_id, sc.chamado_id) AS chamado_id,
+                CONVERT(COALESCE(s_nf.nome, s_sc.nome, 'Geral') USING utf8mb4) COLLATE utf8mb4_unicode_ci AS setor_nome,
+                CONVERT(COALESCE(e_nf.nome, e_sc.nome, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci AS equipamento_nome,
+                CONVERT(COALESCE(e_nf.patrimonio, e_sc.patrimonio, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci AS equipamento_patrimonio,
+                CONVERT(COALESCE(nf.descricao, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci AS detalhes
+            FROM notas_fiscais nf
+            JOIN formas_pagamento fp ON nf.forma_pagamento_id = fp.id
+            LEFT JOIN fornecedores f ON nf.fornecedor_id = f.id
+            LEFT JOIN solicitacoes_compra sc ON COALESCE(nf.solicitacao_compra_id, (SELECT id FROM solicitacoes_compra WHERE nota_fiscal_id = nf.id LIMIT 1)) = sc.id
+            LEFT JOIN setores s_nf ON nf.setor_id = s_nf.id
+            LEFT JOIN setores s_sc ON sc.setor_id = s_sc.id
+            LEFT JOIN equipamentos e_nf ON nf.equipamento_id = e_nf.id
+            LEFT JOIN equipamentos e_sc ON sc.equipamento_id = e_sc.id
+            WHERE DATE(nf.data_emissao) BETWEEN ? AND ?
+            ${filtroForma}
+
+            UNION ALL
+
+            SELECT 
+                CONVERT('Ordem de Compra' USING utf8mb4) COLLATE utf8mb4_unicode_ci AS origem,
+                sc.id AS registro_id,
+                CONVERT(CONCAT('OC #', sc.id) USING utf8mb4) COLLATE utf8mb4_unicode_ci AS documento,
+                DATE(COALESCE(sc.data_financeiro, sc.data_solicitacao)) AS data_evento,
+                COALESCE(sc.valor_real, (SELECT SUM(quantidade * valor_estimado) FROM solicitacoes_compra_itens WHERE solicitacao_id = sc.id), 0) AS valor,
+                sc.parcelas,
+                CONVERT(COALESCE(sc.status, 'Aprovado') USING utf8mb4) COLLATE utf8mb4_unicode_ci AS status_pagamento,
+                fp.id AS forma_pagamento_id,
+                CONVERT(fp.nome USING utf8mb4) COLLATE utf8mb4_unicode_ci AS forma_pagamento_nome,
+                CONVERT(fp.tipo USING utf8mb4) COLLATE utf8mb4_unicode_ci AS forma_pagamento_tipo,
+                CONVERT(COALESCE(fp.ultimos_digitos, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci AS ultimos_digitos,
+                CONVERT(COALESCE(f.nome_fantasia, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci AS fornecedor_nome,
+                sc.id AS ordem_compra_id,
+                sc.chamado_id,
+                CONVERT(COALESCE(s.nome, 'Geral') USING utf8mb4) COLLATE utf8mb4_unicode_ci AS setor_nome,
+                CONVERT(COALESCE(e.nome, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci AS equipamento_nome,
+                CONVERT(COALESCE(e.patrimonio, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci AS equipamento_patrimonio,
+                CONVERT(COALESCE(sc.motivo, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci AS detalhes
+            FROM solicitacoes_compra sc
+            JOIN formas_pagamento fp ON sc.forma_pagamento_id = fp.id
+            LEFT JOIN fornecedores f ON sc.fornecedor_id = f.id
+            LEFT JOIN setores s ON sc.setor_id = s.id
+            LEFT JOIN equipamentos e ON sc.equipamento_id = e.id
+            WHERE sc.nota_fiscal_id IS NULL
+              AND sc.status IN ('Aprovado', 'Comprado', 'Entregue')
+              AND DATE(COALESCE(sc.data_financeiro, sc.data_solicitacao)) BETWEEN ? AND ?
+            ${filtroForma}
+        ) AS extrato
+        ORDER BY data_evento DESC, registro_id DESC
+    `;
+
+    db.query(sql, params, (err, results) => {
+        if (err) return res.status(500).json({ error: err.message });
+        res.json(results || []);
     });
 });
 
@@ -5159,7 +5499,7 @@ app.get('/api/itens-estoque', permitirApenas(['admin', 'coordenador', 'tecnico',
     });
 });
 
-// 1. Listar todas as solicitações (com dados fiscais, status de boletos, anexos, hierarquia de setor e JSON de itens)
+// 1. Listar todas as solicitações (com meio de pagamento autorizado, finalidade, OS e NF)
 app.get('/api/solicitacoes-compra', permitirApenas(['admin', 'coordenador', 'tecnico', 'usuario']), (req, res) => {
     const query = `
         SELECT 
@@ -5170,6 +5510,10 @@ app.get('/api/solicitacoes-compra', permitirApenas(['admin', 'coordenador', 'tec
             f.nome_fantasia AS fornecedor_nome, 
             e.nome AS equipamento_nome, e.patrimonio AS equipamento_patrimonio,
             u.nome AS solicitante_nome,
+            uf.nome AS aprovador_financeiro_nome,
+            fp.nome AS forma_pagamento_nome,
+            fp.tipo AS forma_pagamento_tipo,
+            fp.ultimos_digitos AS forma_pagamento_digitos,
             IFNULL(sc.nota_fiscal_numero, nf.numero_nf) AS nota_fiscal_numero,
             nf.valor_total AS nf_valor_total,
             nf.url_danfe AS nf_url_danfe,
@@ -5189,6 +5533,7 @@ app.get('/api/solicitacoes-compra', permitirApenas(['admin', 'coordenador', 'tec
                         'descricao', sci.descricao,
                         'quantidade', sci.quantidade,
                         'valor_estimado', sci.valor_estimado,
+                        'valor_unitario_real', sci.valor_unitario_real,
                         'subtotal', (sci.quantidade * sci.valor_estimado)
                     )
                 )
@@ -5202,6 +5547,8 @@ app.get('/api/solicitacoes-compra', permitirApenas(['admin', 'coordenador', 'tec
         LEFT JOIN fornecedores f ON sc.fornecedor_id = f.id
         LEFT JOIN equipamentos e ON sc.equipamento_id = e.id
         LEFT JOIN usuarios u ON sc.solicitante_id = u.id
+        LEFT JOIN usuarios uf ON sc.user_financeiro_id = uf.id
+        LEFT JOIN formas_pagamento fp ON sc.forma_pagamento_id = fp.id
         LEFT JOIN notas_fiscais nf ON sc.nota_fiscal_id = nf.id
         ORDER BY sc.id DESC
     `;
@@ -5233,6 +5580,9 @@ app.get('/api/solicitacoes-compra/:id', permitirApenas(['admin', 'coordenador', 
             f.nome_fantasia AS fornecedor_nome, f.cnpj AS fornecedor_cnpj, f.telefone AS fornecedor_telefone,
             e.nome AS equipamento_nome, e.patrimonio AS equipamento_patrimonio, e.modelo AS equipamento_modelo,
             u.nome AS solicitante_nome,
+            uf.nome AS aprovador_financeiro_nome,
+            fp.nome AS forma_pagamento_nome,
+            fp.tipo AS forma_pagamento_tipo,
             IFNULL(sc.nota_fiscal_numero, nf.numero_nf) AS nota_fiscal_numero, nf.chave_acesso AS nota_fiscal_chave
         FROM solicitacoes_compra sc
         LEFT JOIN setores s ON sc.setor_id = s.id
@@ -5241,6 +5591,8 @@ app.get('/api/solicitacoes-compra/:id', permitirApenas(['admin', 'coordenador', 
         LEFT JOIN fornecedores f ON sc.fornecedor_id = f.id
         LEFT JOIN equipamentos e ON sc.equipamento_id = e.id
         LEFT JOIN usuarios u ON sc.solicitante_id = u.id
+        LEFT JOIN usuarios uf ON sc.user_financeiro_id = uf.id
+        LEFT JOIN formas_pagamento fp ON sc.forma_pagamento_id = fp.id
         LEFT JOIN notas_fiscais nf ON sc.nota_fiscal_id = nf.id
         WHERE sc.id = ?
     `;
@@ -5259,9 +5611,12 @@ app.get('/api/solicitacoes-compra/:id', permitirApenas(['admin', 'coordenador', 
     });
 });
 
-// 3. Criar Nova Solicitação
+// 3. Criar Nova Solicitação (com finalidade: Estoque | Aplicacao_Direta_OS | Ativo_Patrimonial)
 app.post('/api/solicitacoes-compra', permitirApenas(['admin', 'coordenador', 'tecnico', 'usuario']), (req, res) => {
-    const { setor_id, fornecedor_id, equipamento_id, chamado_id, solicitante_id, urgencia, motivo, itens, nota_fiscal_id, orcamento_externo_id } = req.body;
+    const {
+        setor_id, fornecedor_id, equipamento_id, chamado_id, solicitante_id,
+        urgencia, finalidade, motivo, itens, nota_fiscal_id, orcamento_externo_id
+    } = req.body;
 
     if (!solicitante_id || !motivo || !itens || itens.length === 0) {
         return res.status(400).json({ error: "Preencha a justificativa e adicione ao menos 1 item na solicitação." });
@@ -5270,20 +5625,23 @@ app.post('/api/solicitacoes-compra', permitirApenas(['admin', 'coordenador', 'te
     db.beginTransaction((err, conn) => {
         if (err) return res.status(500).json({ error: err.message });
 
-        const queryHeader = `
-            INSERT INTO solicitacoes_compra 
-            (setor_id, fornecedor_id, equipamento_id, chamado_id, solicitante_id, urgencia, motivo, nota_fiscal_id, orcamento_externo_id, status, estoque_alimentado, data_solicitacao) 
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pendente', 0, NOW())
-        `;
-
         const v_setor = setor_id && setor_id !== "" ? Number(setor_id) : null;
         const v_fornecedor = fornecedor_id && fornecedor_id !== "" ? Number(fornecedor_id) : null;
         const v_equip = equipamento_id && equipamento_id !== "" ? Number(equipamento_id) : null;
         const v_chamado = chamado_id && chamado_id !== "" ? Number(chamado_id) : null;
         const v_nf = nota_fiscal_id && nota_fiscal_id !== "" ? Number(nota_fiscal_id) : null;
         const v_orc = orcamento_externo_id && orcamento_externo_id !== "" ? Number(orcamento_externo_id) : null;
+        const v_finalidade = ['Estoque', 'Aplicacao_Direta_OS', 'Ativo_Patrimonial'].includes(finalidade)
+            ? finalidade
+            : (v_chamado ? 'Aplicacao_Direta_OS' : 'Estoque');
 
-        conn.query(queryHeader, [v_setor, v_fornecedor, v_equip, v_chamado, Number(solicitante_id), urgencia || 'Média', motivo.trim(), v_nf, v_orc], (errIns, resultIns) => {
+        const queryHeader = `
+            INSERT INTO solicitacoes_compra 
+            (setor_id, fornecedor_id, equipamento_id, chamado_id, solicitante_id, urgencia, finalidade, motivo, nota_fiscal_id, orcamento_externo_id, status, estoque_alimentado, data_solicitacao) 
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pendente', 0, NOW())
+        `;
+
+        conn.query(queryHeader, [v_setor, v_fornecedor, v_equip, v_chamado, Number(solicitante_id), urgencia || 'Média', v_finalidade, motivo.trim(), v_nf, v_orc], (errIns, resultIns) => {
             if (errIns) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errIns.message }); });
 
             const solicitacaoId = resultIns.insertId;
@@ -5302,7 +5660,7 @@ app.post('/api/solicitacoes-compra', permitirApenas(['admin', 'coordenador', 'te
 
                 if (v_chamado) {
                     const descItens = itens.map(i => `${i.quantidade}x ${i.descricao}`).join(', ');
-                    const msgHistOs = `[🛒 COMPRA SOLICITADA] Gerada Solicitação de Compra #${solicitacaoId} (${descItens}). Urgência: ${urgencia || 'Média'}.`;
+                    const msgHistOs = `[🛒 COMPRA SOLICITADA] Gerada Ordem de Compra #${solicitacaoId} (${descItens}). Finalidade: ${v_finalidade} | Urgência: ${urgencia || 'Média'}.`;
                     const qHist = `INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro) VALUES (?, 'Sistema', ?, 'Em Atendimento', NOW())`;
 
                     conn.query(qHist, [v_chamado, msgHistOs], (errHist) => {
@@ -5329,7 +5687,11 @@ app.post('/api/solicitacoes-compra', permitirApenas(['admin', 'coordenador', 'te
 // 4. Editar Solicitação
 app.put('/api/solicitacoes-compra/:id', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
     const { id } = req.params;
-    const { setor_id, fornecedor_id, equipamento_id, chamado_id, urgencia, motivo, itens, nota_fiscal_id, orcamento_externo_id } = req.body;
+    const {
+        setor_id, fornecedor_id, equipamento_id, chamado_id, urgencia,
+        finalidade, motivo, itens, nota_fiscal_id, orcamento_externo_id,
+        forma_pagamento_id, parcelas
+    } = req.body;
 
     if (!motivo || !itens || itens.length === 0) {
         return res.status(400).json({ error: "Informe o motivo e ao menos 1 item." });
@@ -5338,20 +5700,25 @@ app.put('/api/solicitacoes-compra/:id', permitirApenas(['admin', 'coordenador', 
     db.beginTransaction((err, conn) => {
         if (err) return res.status(500).json({ error: err.message });
 
-        const queryHeader = `
-            UPDATE solicitacoes_compra 
-            SET setor_id = ?, fornecedor_id = ?, equipamento_id = ?, chamado_id = ?, urgencia = ?, motivo = ?, nota_fiscal_id = ?, orcamento_externo_id = ?
-            WHERE id = ?
-        `;
-
         const v_setor = setor_id && setor_id !== "" ? Number(setor_id) : null;
         const v_fornecedor = fornecedor_id && fornecedor_id !== "" ? Number(fornecedor_id) : null;
         const v_equip = equipamento_id && equipamento_id !== "" ? Number(equipamento_id) : null;
         const v_chamado = chamado_id && chamado_id !== "" ? Number(chamado_id) : null;
         const v_nf = nota_fiscal_id && nota_fiscal_id !== "" ? Number(nota_fiscal_id) : null;
         const v_orc = orcamento_externo_id && orcamento_externo_id !== "" ? Number(orcamento_externo_id) : null;
+        const v_fp = forma_pagamento_id && forma_pagamento_id !== "" ? Number(forma_pagamento_id) : null;
+        const v_parcelas = parcelas ? Math.max(1, Number(parcelas)) : 1;
+        const v_finalidade = ['Estoque', 'Aplicacao_Direta_OS', 'Ativo_Patrimonial'].includes(finalidade) ? finalidade : 'Estoque';
 
-        conn.query(queryHeader, [v_setor, v_fornecedor, v_equip, v_chamado, urgencia || 'Média', motivo.trim(), v_nf, v_orc, id], (errUp) => {
+        const queryHeader = `
+            UPDATE solicitacoes_compra 
+            SET setor_id = ?, fornecedor_id = ?, equipamento_id = ?, chamado_id = ?, urgencia = ?, finalidade = ?,
+                motivo = ?, nota_fiscal_id = ?, orcamento_externo_id = ?,
+                forma_pagamento_id = COALESCE(?, forma_pagamento_id), parcelas = ?
+            WHERE id = ?
+        `;
+
+        conn.query(queryHeader, [v_setor, v_fornecedor, v_equip, v_chamado, urgencia || 'Média', v_finalidade, motivo.trim(), v_nf, v_orc, v_fp, v_parcelas, id], (errUp) => {
             if (errUp) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUp.message }); });
 
             conn.query("DELETE FROM solicitacoes_compra_itens WHERE solicitacao_id = ?", [id], (errDel) => {
@@ -5380,31 +5747,50 @@ app.put('/api/solicitacoes-compra/:id', permitirApenas(['admin', 'coordenador', 
     });
 });
 
-// 5. Alterar Status com Trava Anti-Duplicidade no Estoque + Histórico + Notificação OS
+// 5. Alterar Status (Autorização Financeira com Meio de Pagamento + Baixa + Rateio na OS/Ativo)
 app.patch('/api/solicitacoes-compra/:id/status', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
     const { id } = req.params;
-    const { status, usuario_id, valor_real, nota_fiscal_numero, alimentar_estoque } = req.body;
+    const {
+        status, usuario_id, valor_real, nota_fiscal_numero,
+        alimentar_estoque, forma_pagamento_id, parcelas, observacao_financeiro
+    } = req.body;
 
     db.beginTransaction((err, conn) => {
         if (err) return res.status(500).json({ error: err.message });
 
-        conn.query("SELECT chamado_id, nota_fiscal_id, setor_id, COALESCE(estoque_alimentado, 0) AS estoque_alimentado FROM solicitacoes_compra WHERE id = ? FOR UPDATE", [id], (errSol, resSol) => {
+        const sqlSelect = `
+            SELECT sc.*, f.nome_fantasia AS fornecedor_nome
+            FROM solicitacoes_compra sc
+            LEFT JOIN fornecedores f ON sc.fornecedor_id = f.id
+            WHERE sc.id = ? FOR UPDATE
+        `;
+
+        conn.query(sqlSelect, [id], (errSol, resSol) => {
             if (errSol || resSol.length === 0) {
                 return conn.rollback(() => { conn.release(); res.status(errSol ? 500 : 404).json({ error: errSol ? errSol.message : "Solicitação não encontrada." }); });
             }
 
             const dadosSol = resSol[0];
             const chamadoVinculadoId = dadosSol.chamado_id;
+            const equipamentoVinculadoId = dadosSol.equipamento_id;
             const nfIdVinculada = dadosSol.nota_fiscal_id;
             const jaAlimentou = Number(dadosSol.estoque_alimentado) === 1;
-            const deveAlimentarAgora = (status === 'Entregue' || status === 'Comprado') && alimentar_estoque !== false && !jaAlimentou;
+
+            const ehFinalidadeEstoque = (dadosSol.finalidade || 'Estoque') === 'Estoque';
+            const deveAlimentarAgora = (status === 'Entregue' || status === 'Comprado')
+                && (alimentar_estoque !== undefined ? Boolean(alimentar_estoque) : ehFinalidadeEstoque)
+                && !jaAlimentou;
+
+            const valorRealNumerico = valor_real !== undefined && valor_real !== null && valor_real !== ''
+                ? Number(String(valor_real).replace(',', '.'))
+                : null;
 
             let campos = ['status = ?'];
             let params = [status];
 
-            if (valor_real !== undefined && valor_real !== null && valor_real !== '') {
+            if (valorRealNumerico !== null) {
                 campos.push('valor_real = ?');
-                params.push(Number(String(valor_real).replace(',', '.')));
+                params.push(valorRealNumerico);
             }
 
             if (nota_fiscal_numero !== undefined && nota_fiscal_numero !== null) {
@@ -5412,16 +5798,28 @@ app.patch('/api/solicitacoes-compra/:id/status', permitirApenas(['admin', 'coord
                 params.push(String(nota_fiscal_numero).trim());
             }
 
+            if (forma_pagamento_id !== undefined && forma_pagamento_id !== null && forma_pagamento_id !== '') {
+                campos.push('forma_pagamento_id = ?');
+                params.push(Number(forma_pagamento_id));
+            }
+
+            if (parcelas !== undefined && parcelas !== null && parcelas !== '') {
+                campos.push('parcelas = ?');
+                params.push(Math.max(1, Number(parcelas)));
+            }
+
+            if (observacao_financeiro !== undefined && observacao_financeiro !== null) {
+                campos.push('observacao_financeiro = ?');
+                params.push(String(observacao_financeiro).trim());
+            }
+
             if (deveAlimentarAgora) {
                 campos.push('estoque_alimentado = 1');
             }
 
-            if (status === 'Financeiro') {
+            if (status === 'Aprovado' || status === 'Negado') {
                 campos.push('user_financeiro_id = ?', 'data_financeiro = NOW()');
-                params.push(usuario_id);
-            } else if (status === 'Diretoria' || status === 'Aprovado') {
-                campos.push('user_diretoria_id = ?', 'data_diretoria = NOW()');
-                params.push(usuario_id);
+                params.push(usuario_id || 1);
             }
 
             params.push(id);
@@ -5430,28 +5828,62 @@ app.patch('/api/solicitacoes-compra/:id/status', permitirApenas(['admin', 'coord
             conn.query(queryUpdate, params, (errUp) => {
                 if (errUp) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUp.message }); });
 
+                const apropriarCustoOsEAtivo = (callbackAprop) => {
+                    if ((status === 'Entregue' || status === 'Comprado') && chamadoVinculadoId) {
+                        const custoParaOS = valorRealNumerico || Number(dadosSol.valor_real || 0);
+                        if (custoParaOS > 0) {
+                            conn.query(
+                                `UPDATE chamados 
+                                 SET custo_servico = GREATEST(COALESCE(custo_servico, 0), ?),
+                                     fornecedor_id = COALESCE(?, fornecedor_id),
+                                     nf_referencia = COALESCE(NULLIF(?, ''), nf_referencia)
+                                 WHERE id = ?`,
+                                [custoParaOS, dadosSol.fornecedor_id, nota_fiscal_numero || '', chamadoVinculadoId]
+                            );
+                        }
+
+                        if (equipamentoVinculadoId && custoParaOS > 0) {
+                            const descEquip = `[COMPRA / PEÇA APLICADA] OC #${id}${nota_fiscal_numero ? ` (NF #${nota_fiscal_numero})` : ''} — Valor: R$ ${custoParaOS.toFixed(2)}.`;
+                            conn.query(
+                                `INSERT INTO equipamentos_historico (equipamento_id, status_anterior, status_novo, descricao_log, tecnico_nome, data_movimentacao)
+                                 VALUES (?, 'Em Manutenção', 'Em Manutenção', ?, 'Compras / Financeiro', NOW())`,
+                                [equipamentoVinculadoId, descEquip]
+                            );
+                        }
+                    }
+                    callbackAprop();
+                };
+
                 const finalizarTransacao = (msgEstoque) => {
-                    if ((status === 'Entregue' || status === 'Comprado') && chamadoVinculadoId && deveAlimentarAgora) {
-                        const nfTexto = nota_fiscal_numero ? ` (NF: #${nota_fiscal_numero})` : '';
-                        const msgAvisoOS = `🔔 [PEÇA DISPONÍVEL] O material solicitado na Compra #${id}${nfTexto} foi entregue/comprado e creditado no Almoxarifado!`;
-                        const qAviso = `INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro) VALUES (?, 'Almoxarifado', ?, 'Em Atendimento', NOW())`;
+                    apropriarCustoOsEAtivo(() => {
+                        if (chamadoVinculadoId && (status === 'Aprovado' || status === 'Entregue' || status === 'Comprado')) {
+                            const nfTexto = nota_fiscal_numero ? ` (NF: #${nota_fiscal_numero})` : '';
+                            const valTexto = valorRealNumerico ? ` | Valor: R$ ${valorRealNumerico.toFixed(2)}` : '';
+                            const msgAvisoOS = status === 'Aprovado'
+                                ? `✅ [COMPRA AUTORIZADA] A Ordem de Compra #${id} foi autorizada pelo Financeiro${valTexto}.`
+                                : `🔔 [MATERIAL COMPRADO / ENTREGUE] Pedido #${id}${nfTexto}${valTexto} (${msgEstoque}).`;
 
-                        conn.query(qAviso, [chamadoVinculadoId, msgAvisoOS], (errAviso) => {
-                            if (errAviso) console.error("⚠️ Falha ao injetar aviso de peça na OS:", errAviso.message);
+                            conn.query(
+                                `INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro) VALUES (?, 'Compras / Financeiro', ?, 'Em Atendimento', NOW())`,
+                                [chamadoVinculadoId, msgAvisoOS],
+                                (errAviso) => {
+                                    if (errAviso) console.error("⚠️ Falha ao injetar aviso na OS:", errAviso.message);
 
+                                    conn.commit((errCommit) => {
+                                        if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
+                                        conn.release();
+                                        res.json({ message: `Status atualizado para ${status} e OS #${chamadoVinculadoId} notificada! ✅` });
+                                    });
+                                }
+                            );
+                        } else {
                             conn.commit((errCommit) => {
                                 if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
                                 conn.release();
-                                res.json({ message: `Status alterado para ${status}, ${msgEstoque} e OS #${chamadoVinculadoId} notificada! 📦✅` });
+                                res.json({ message: `Status alterado para ${status} (${msgEstoque}).` });
                             });
-                        });
-                    } else {
-                        conn.commit((errCommit) => {
-                            if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
-                            conn.release();
-                            res.json({ message: `Status alterado para ${status} (${msgEstoque}).` });
-                        });
-                    }
+                        }
+                    });
                 };
 
                 if (deveAlimentarAgora) {
@@ -5470,7 +5902,7 @@ app.patch('/api/solicitacoes-compra/:id/status', permitirApenas(['admin', 'coord
 
                             const itemAtual = itensPedido[index];
                             const qtd = Number(itemAtual.quantidade || 1);
-                            const vUnit = Number(itemAtual.valor_estimado || 0);
+                            const vUnit = Number(itemAtual.valor_unitario_real || itemAtual.valor_estimado || 0);
 
                             const creditarEntradaNoItem = (idItemEstoque) => {
                                 const sqlEntrada = `
@@ -5482,7 +5914,7 @@ app.patch('/api/solicitacoes-compra/:id/status', permitirApenas(['admin', 'coord
                                     idItemEstoque,
                                     qtd,
                                     vUnit,
-                                    nota_fiscal_numero ? String(nota_fiscal_numero).trim() : `Compra #${id}`,
+                                    nota_fiscal_numero ? String(nota_fiscal_numero).trim() : `OC #${id}`,
                                     nfIdVinculada || null
                                 ], (errEntrada) => {
                                     if (errEntrada) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errEntrada.message }); });
@@ -5509,7 +5941,7 @@ app.patch('/api/solicitacoes-compra/:id/status', permitirApenas(['admin', 'coord
                                     INSERT INTO itens_estoque (nome, descricao, quantidade, valor_unitario, estoque_minimo, data_cadastro, data_atualizacao)
                                     VALUES (?, ?, ?, ?, 5, NOW(), NOW())
                                 `;
-                                conn.query(sqlNovoItem, [itemAtual.descricao.trim(), 'Cadastrado automaticamente via Compra #' + id, qtd, vUnit], (errInsItem, resInsItem) => {
+                                conn.query(sqlNovoItem, [itemAtual.descricao.trim(), 'Cadastrado automaticamente via OC #' + id, qtd, vUnit], (errInsItem, resInsItem) => {
                                     if (errInsItem) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errInsItem.message }); });
 
                                     const novoItemId = resInsItem.insertId;
@@ -5524,7 +5956,9 @@ app.patch('/api/solicitacoes-compra/:id/status', permitirApenas(['admin', 'coord
                         processarProximoItem();
                     });
                 } else {
-                    const infoTrava = jaAlimentou && (status === 'Entregue' || status === 'Comprado')
+                    const infoTrava = !ehFinalidadeEstoque
+                        ? "aplicação direta em OS/Ativo (sem entrada em prateleira)"
+                        : jaAlimentou
                         ? "estoque já havia sido creditado anteriormente — duplicidade evitada"
                         : "sem movimentação de estoque";
                     finalizarTransacao(infoTrava);
@@ -7111,11 +7545,10 @@ app.get('/api/categorias-chamado', (req, res) => {
     });
 });
 
-// ==========================================
-// 📑 MÓDULO: ORÇAMENTOS EXTERNOS (COM SUPORTE AVULSO/PREDIAL E ANEXO)
-// ==========================================
+// =========================================================================
+// 📑 MÓDULO: ORÇAMENTOS EXTERNOS (INTEGRADO A FINANCEIRO, NF, OS E PREDIAL)
+// =========================================================================
 
-// Inicialização segura de diretório e uploads sem conflito de escopo
 let uploadOrcamento;
 
 (() => {
@@ -7130,9 +7563,7 @@ let uploadOrcamento;
         }
 
         const storageOrcamento = _multer.diskStorage({
-            destination: (req, file, cb) => {
-                cb(null, pastaUploads);
-            },
+            destination: (req, file, cb) => cb(null, pastaUploads),
             filename: (req, file, cb) => {
                 const ext = _path.extname(file.originalname);
                 const nomeLimpo = _path.basename(file.originalname, ext).replace(/[^a-zA-Z0-9]/g, '_');
@@ -7145,38 +7576,62 @@ let uploadOrcamento;
             limits: { fileSize: 15 * 1024 * 1024 }
         });
     } catch (err) {
-        console.warn("⚠️ Multer não pôde ser carregado. Fallback sem upload ativado.");
+        console.warn("⚠️ Multer não pôde ser carregado para orçamentos. Fallback sem upload ativado.");
         uploadOrcamento = { single: () => (req, res, next) => next() };
     }
 })();
 
-// 1. Listar todos os orçamentos (Rota principal da tabela)
-app.get('/api/orcamentos-externos', (req, res) => {
-    const nivel = (req.headers['x-usuario-nivel'] || '').toLowerCase().trim();
-    if (nivel && !['admin', 'coordenador', 'tecnico'].includes(nivel)) {
-        return res.status(403).json({ error: 'Acesso não autorizado: Cabeçalho de privilégio ausente ou inválido.' });
-    }
-
+// 1. Listar todos os orçamentos (com Meio de Pagamento, NF vinculada, Boletos e JSON de Itens)
+app.get('/api/orcamentos-externos', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
     const query = `
         WITH RECURSIVE ArvoreSetores AS (
-            SELECT id, setor_pai_id, nome, CAST(nome AS CHAR(1000)) as caminho
+            SELECT id, setor_pai_id, nome, CAST(nome AS CHAR(1000)) AS caminho
             FROM setores
             WHERE setor_pai_id IS NULL OR setor_pai_id = 0
-            
             UNION ALL
-            
             SELECT filho.id, filho.setor_pai_id, filho.nome, CONCAT(pai.caminho, ' > ', filho.nome)
             FROM setores filho
             INNER JOIN ArvoreSetores pai ON filho.setor_pai_id = pai.id
         )
-        SELECT o.id, o.codigo_orcamento, o.fornecedor_id, o.setor_id, o.data_emissao, 
-               o.valor_total, o.status, o.tipo_orcamento, o.observacoes, o.anexo_url, o.created_at,
-               COALESCE(f.nome_fantasia, f.razao_social, 'Prestador Avulso') AS fornecedor_nome,
-               COALESCE(s.caminho, 'Geral / Manutenção') AS setor_nome,
-               (SELECT COUNT(*) FROM orcamentos_externos_itens oi WHERE oi.orcamento_id = o.id) AS total_itens
+        SELECT 
+            o.id, o.codigo_orcamento, o.fornecedor_id, o.setor_id, o.data_emissao, 
+            o.valor_total, o.forma_pagamento_id, o.parcelas, o.nota_fiscal_id,
+            IFNULL(o.nota_fiscal_numero, nf.numero_nf) AS nota_fiscal_numero,
+            nf.valor_total AS nf_valor_total,
+            nf.url_danfe AS nf_url_danfe,
+            nf.status AS nf_status,
+            o.status, o.tipo_orcamento, o.observacoes, o.anexo_url, o.created_at,
+            o.justificativa_aprovacao, o.data_aprovacao,
+            fp.nome AS forma_pagamento_nome,
+            fp.tipo AS forma_pagamento_tipo,
+            fp.ultimos_digitos AS forma_pagamento_digitos,
+            COALESCE(f.nome_fantasia, f.razao_social, 'Prestador Avulso') AS fornecedor_nome,
+            COALESCE(s.caminho, 'Geral / Manutenção') AS setor_nome,
+            u_aprov.nome AS aprovado_por_nome,
+            (SELECT COUNT(*) FROM orcamentos_externos_itens oi WHERE oi.orcamento_id = o.id) AS total_itens,
+            (SELECT COUNT(*) FROM boletos b WHERE b.nota_fiscal_id = nf.id) AS total_boletos,
+            (SELECT COUNT(*) FROM boletos b WHERE b.nota_fiscal_id = nf.id AND b.status_pagamento != 'Pago' AND b.data_vencimento < CURDATE()) AS boletos_atrasados,
+            (SELECT COUNT(*) FROM boletos b WHERE b.nota_fiscal_id = nf.id AND b.status_pagamento != 'Pago' AND b.data_vencimento BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 5 DAY)) AS boletos_vencendo_breve,
+            (
+                SELECT JSON_ARRAYAGG(
+                    JSON_OBJECT(
+                        'id', oi.id,
+                        'chamado_id', oi.chamado_id,
+                        'equipamento_id', oi.equipamento_id,
+                        'item_titulo', oi.item_titulo,
+                        'descricao_proposta', oi.descricao_proposta,
+                        'valor_unitario', oi.valor_unitario
+                    )
+                )
+                FROM orcamentos_externos_itens oi
+                WHERE oi.orcamento_id = o.id
+            ) AS itens_json
         FROM orcamentos_externos o
         LEFT JOIN fornecedores f ON o.fornecedor_id = f.id
         LEFT JOIN ArvoreSetores s ON o.setor_id = s.id
+        LEFT JOIN formas_pagamento fp ON o.forma_pagamento_id = fp.id
+        LEFT JOIN notas_fiscais nf ON o.nota_fiscal_id = nf.id
+        LEFT JOIN usuarios u_aprov ON o.aprovado_por_id = u_aprov.id
         ORDER BY o.id DESC
     `;
 
@@ -7185,36 +7640,39 @@ app.get('/api/orcamentos-externos', (req, res) => {
             console.error("❌ Erro ao listar orçamentos externos:", err.message);
             return res.status(500).json({ error: err.message });
         }
-        res.json(rows);
+
+        const formatados = (rows || []).map(r => {
+            let itens = [];
+            try {
+                itens = typeof r.itens_json === 'string' ? JSON.parse(r.itens_json) : (r.itens_json || []);
+            } catch {
+                itens = [];
+            }
+            return { ...r, itens };
+        });
+
+        res.json(formatados);
     });
 });
 
-// 2. Buscar chamados disponíveis para orçar (Admin, Coordenador e Técnico) - Traz todas as OSs ativas
-app.get('/api/orcamentos-externos/chamados-disponiveis', (req, res) => {
-    const nivel = (req.headers['x-usuario-nivel'] || '').toLowerCase().trim();
-    if (nivel && !['admin', 'coordenador', 'tecnico'].includes(nivel)) {
-        return res.status(403).json({ error: 'Acesso não autorizado.' });
-    }
-
+// 2. Buscar chamados disponíveis para orçar (OSs abertas / em atendimento)
+app.get('/api/orcamentos-externos/chamados-disponiveis', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
     const query = `
         WITH RECURSIVE ArvoreSetores AS (
-            SELECT id, setor_pai_id, nome, CAST(nome AS CHAR(1000)) as caminho
+            SELECT id, setor_pai_id, nome, CAST(nome AS CHAR(1000)) AS caminho
             FROM setores
             WHERE setor_pai_id IS NULL OR setor_pai_id = 0
-            
             UNION ALL
-            
             SELECT filho.id, filho.setor_pai_id, filho.nome, CONCAT(pai.caminho, ' > ', filho.nome)
             FROM setores filho
             INNER JOIN ArvoreSetores pai ON filho.setor_pai_id = pai.id
         )
-        SELECT c.id, c.titulo, c.equipamento_id, c.fornecedor_id, c.status, c.em_manutencao_externa,
+        SELECT c.id, c.titulo, c.equipamento_id, c.fornecedor_id, c.setor_id, c.status, c.em_manutencao_externa,
                e.nome AS equipamento_nome, e.patrimonio, e.num_serie, s.caminho AS setor_nome
         FROM chamados c
         LEFT JOIN equipamentos e ON c.equipamento_id = e.id
         LEFT JOIN ArvoreSetores s ON c.setor_id = s.id
-        WHERE c.status != 'Concluído' 
-          AND c.status != 'Cancelado'
+        WHERE c.status NOT IN ('Concluído', 'Cancelado')
         ORDER BY c.id DESC
     `;
 
@@ -7223,107 +7681,126 @@ app.get('/api/orcamentos-externos/chamados-disponiveis', (req, res) => {
             console.error("❌ Erro na busca de chamados disponíveis:", err.message);
             return res.status(500).json({ error: err.message });
         }
-        res.json(rows);
+        res.json(rows || []);
     });
 });
 
-// 3. Criar novo orçamento (Misto: OS ou Avulso + Anexo)
-app.post('/api/orcamentos-externos', uploadOrcamento.single('anexo'), (req, res) => {
-    const nivel = (req.headers['x-usuario-nivel'] || '').toLowerCase().trim();
-    if (!['admin', 'coordenador'].includes(nivel)) {
-        return res.status(403).json({ error: 'Acesso não autorizado.' });
-    }
-
-    const fornecedor_id = req.body.fornecedor_id;
-    const setor_id = req.body.setor_id || null;
-    const observacoes = req.body.observacoes || null;
+// 3. Criar novo orçamento (Misto: OS ou Avulso + Anexo) - Transacional
+app.post('/api/orcamentos-externos', permitirApenas(['admin', 'coordenador']), uploadOrcamento.single('anexo'), (req, res) => {
+    const { fornecedor_id, setor_id, observacoes } = req.body;
     let itens = [];
 
     try {
         itens = typeof req.body.itens === 'string' ? JSON.parse(req.body.itens) : (req.body.itens || []);
-    } catch (e) {
+    } catch {
         return res.status(400).json({ error: 'Formato de itens inválido na requisição.' });
     }
 
     if (!fornecedor_id || !Array.isArray(itens) || itens.length === 0) {
-        return res.status(400).json({ error: 'Fornecedor e itens são obrigatórios.' });
+        return res.status(400).json({ error: 'Fornecedor e ao menos 1 item de serviço são obrigatórios.' });
     }
 
+    const v_fornecedor = Number(fornecedor_id);
+    const v_setor = setor_id && setor_id !== "" && setor_id !== "null" ? Number(setor_id) : null;
     const anexoUrl = req.file ? `/uploads/orcamentos/${req.file.filename}` : null;
     const codigo = `ORC-${new Date().getFullYear()}-${Date.now().toString().slice(-5)}`;
     const valorTotal = itens.reduce((acc, it) => acc + (Number(it.valor_unitario) || 0), 0);
-    const usuarioId = req.headers['x-usuario-id'] || 1;
+    const usuarioId = Number(req.headers['x-usuario-id'] || 1);
 
     const temOS = itens.some(i => i.chamado_id);
     const temAvulso = itens.some(i => !i.chamado_id);
     const tipoOrcamento = temOS && temAvulso ? 'misto' : (temOS ? 'os' : 'avulso');
 
-    const queryMestre = `
-        INSERT INTO orcamentos_externos 
-        (codigo_orcamento, fornecedor_id, setor_id, data_emissao, valor_total, status, tipo_orcamento, observacoes, anexo_url, criado_por_id)
-        VALUES (?, ?, ?, CURDATE(), ?, 'Pendente Aprovação', ?, ?, ?, ?)
-    `;
+    db.beginTransaction((err, conn) => {
+        if (err) return res.status(500).json({ error: err.message });
 
-    db.query(queryMestre, [codigo, fornecedor_id, setor_id, valorTotal, tipoOrcamento, observacoes, anexoUrl, usuarioId], (err, result) => {
-        if (err) {
-            console.error("❌ Erro ao criar orçamento mestre:", err.message);
-            return res.status(500).json({ error: `Erro no banco: ${err.message}` });
-        }
+        const queryMestre = `
+            INSERT INTO orcamentos_externos 
+            (codigo_orcamento, fornecedor_id, setor_id, data_emissao, valor_total, status, tipo_orcamento, observacoes, anexo_url, criado_por_id)
+            VALUES (?, ?, ?, CURDATE(), ?, 'Pendente Aprovação', ?, ?, ?, ?)
+        `;
 
-        const orcamentoId = result.insertId;
+        conn.query(queryMestre, [codigo, v_fornecedor, v_setor, valorTotal, tipoOrcamento, observacoes || null, anexoUrl, usuarioId], (errIns, result) => {
+            if (errIns) {
+                return conn.rollback(() => { conn.release(); res.status(500).json({ error: errIns.message }); });
+            }
 
-        itens.forEach((item) => {
-            const queryItem = `
-                INSERT INTO orcamentos_externos_itens 
-                (orcamento_id, chamado_id, item_titulo, setor_id, equipamento_id, descricao_proposta, valor_unitario)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            `;
+            const orcamentoId = result.insertId;
 
-            db.query(queryItem, [
+            const valuesItens = itens.map(item => [
                 orcamentoId,
-                item.chamado_id || null,
+                item.chamado_id ? Number(item.chamado_id) : null,
                 item.item_titulo || (item.chamado_id ? `OS #${item.chamado_id} - ${item.equipamento_nome || ''}` : 'Serviço Predial / Avulso'),
-                item.setor_id || setor_id || null,
-                item.equipamento_id || null,
+                item.setor_id ? Number(item.setor_id) : v_setor,
+                item.equipamento_id ? Number(item.equipamento_id) : null,
                 item.descricao_proposta || '',
                 Number(item.valor_unitario) || 0
-            ], (errItem) => {
-                if (errItem) console.error("⚠️ Erro ao inserir item do lote:", errItem.message);
+            ]);
+
+            const queryItens = `
+                INSERT INTO orcamentos_externos_itens 
+                (orcamento_id, chamado_id, item_titulo, setor_id, equipamento_id, descricao_proposta, valor_unitario)
+                VALUES ?
+            `;
+
+            conn.query(queryItens, [valuesItens], (errItens) => {
+                if (errItens) {
+                    return conn.rollback(() => { conn.release(); res.status(500).json({ error: errItens.message }); });
+                }
+
+                const tarefasOS = itens
+                    .filter(item => item.chamado_id)
+                    .map(item => new Promise((resolve, reject) => {
+                        const valItem = Number(item.valor_unitario) || 0;
+                        conn.query(
+                            `UPDATE chamados SET custo_servico = ?, fornecedor_id = ? WHERE id = ?`,
+                            [valItem, v_fornecedor, Number(item.chamado_id)],
+                            (errUpCh) => {
+                                if (errUpCh) return reject(errUpCh);
+                                conn.query(
+                                    `INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro) VALUES (?, 'Sistema', ?, 'Em Atendimento', NOW())`,
+                                    [Number(item.chamado_id), `[📑 ORÇAMENTO GERADO] Vinculado ao Lote ${codigo} no valor de R$ ${valItem.toFixed(2)}.`],
+                                    (errHist) => (errHist ? reject(errHist) : resolve())
+                                );
+                            }
+                        );
+                    }));
+
+                Promise.all(tarefasOS)
+                    .then(() => {
+                        conn.commit((errCommit) => {
+                            if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
+                            conn.release();
+                            res.status(201).json({ success: true, orcamentoId, codigo, message: `Orçamento ${codigo} criado com sucesso!` });
+                        });
+                    })
+                    .catch((errTask) => {
+                        conn.rollback(() => { conn.release(); res.status(500).json({ error: errTask.message }); });
+                    });
             });
-
-            if (item.chamado_id) {
-                db.query(
-                    `UPDATE chamados SET custo_servico = ?, fornecedor_id = ? WHERE id = ?`,
-                    [Number(item.valor_unitario) || 0, fornecedor_id, item.chamado_id]
-                );
-
-                db.query(
-                    `INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro) VALUES (?, 'Sistema', ?, 'Em Atendimento', NOW())`,
-                    [item.chamado_id, `[ORÇAMENTO GERADO] Vinculado ao Lote ${codigo} no valor de R$ ${Number(item.valor_unitario).toFixed(2)}.`]
-                );
-            }
         });
-
-        return res.json({ success: true, orcamentoId, codigo });
     });
 });
 
-// 4. Detalhes completos para espelho e impressão (Enriquecido com Setor Hierárquico e Ficha do Prestador)
-app.get('/api/orcamentos-externos/:id', (req, res) => {
+// 4. Detalhes completos para espelho e impressão A4
+app.get('/api/orcamentos-externos/:id', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
     const queryOrc = `
         WITH RECURSIVE ArvoreSetores AS (
-            SELECT id, setor_pai_id, nome, CAST(nome AS CHAR(1000)) as caminho
+            SELECT id, setor_pai_id, nome, CAST(nome AS CHAR(1000)) AS caminho
             FROM setores
             WHERE setor_pai_id IS NULL OR setor_pai_id = 0
-            
             UNION ALL
-            
             SELECT filho.id, filho.setor_pai_id, filho.nome, CONCAT(pai.caminho, ' > ', filho.nome)
             FROM setores filho
             INNER JOIN ArvoreSetores pai ON filho.setor_pai_id = pai.id
         )
         SELECT 
             o.*, 
+            fp.nome AS forma_pagamento_nome,
+            fp.tipo AS forma_pagamento_tipo,
+            fp.ultimos_digitos AS forma_pagamento_digitos,
+            IFNULL(o.nota_fiscal_numero, nf.numero_nf) AS nota_fiscal_numero,
+            nf.url_danfe AS nf_url_danfe,
             COALESCE(f.nome_fantasia, f.razao_social, 'Prestador Autorizado') AS fornecedor_nome, 
             f.razao_social, 
             f.cnpj, 
@@ -7337,13 +7814,16 @@ app.get('/api/orcamentos-externos/:id', (req, res) => {
         FROM orcamentos_externos o
         LEFT JOIN fornecedores f ON o.fornecedor_id = f.id
         LEFT JOIN ArvoreSetores s ON o.setor_id = s.id
+        LEFT JOIN formas_pagamento fp ON o.forma_pagamento_id = fp.id
+        LEFT JOIN notas_fiscais nf ON o.nota_fiscal_id = nf.id
         LEFT JOIN usuarios u_criador ON o.criado_por_id = u_criador.id
         LEFT JOIN usuarios u_aprovador ON o.aprovado_por_id = u_aprovador.id
         WHERE o.id = ?
     `;
 
     db.query(queryOrc, [req.params.id], (err, rows) => {
-        if (err || rows.length === 0) {
+        if (err) return res.status(500).json({ error: err.message });
+        if (!rows || rows.length === 0) {
             return res.status(404).json({ error: 'Orçamento não encontrado.' });
         }
 
@@ -7351,12 +7831,10 @@ app.get('/api/orcamentos-externos/:id', (req, res) => {
 
         const queryItens = `
             WITH RECURSIVE ArvoreSetoresItens AS (
-                SELECT id, setor_pai_id, nome, CAST(nome AS CHAR(1000)) as caminho
+                SELECT id, setor_pai_id, nome, CAST(nome AS CHAR(1000)) AS caminho
                 FROM setores
                 WHERE setor_pai_id IS NULL OR setor_pai_id = 0
-                
                 UNION ALL
-                
                 SELECT filho.id, filho.setor_pai_id, filho.nome, CONCAT(pai.caminho, ' > ', filho.nome)
                 FROM setores filho
                 INNER JOIN ArvoreSetoresItens pai ON filho.setor_pai_id = pai.id
@@ -7381,143 +7859,207 @@ app.get('/api/orcamentos-externos/:id', (req, res) => {
 
         db.query(queryItens, [req.params.id], (errItens, itens) => {
             if (errItens) return res.status(500).json({ error: errItens.message });
-            res.json({ orcamento, itens });
+            res.json({ orcamento, itens: itens || [] });
         });
     });
 });
 
-// 5. Aprovação com Separação Contábil Estrita (Evita Furo de Duplicação)
-app.patch('/api/orcamentos-externos/:id/aprovar', (req, res) => {
-    const nivel = (req.headers['x-usuario-nivel'] || '').toLowerCase().trim();
-    if (!['admin', 'coordenador'].includes(nivel)) {
-        return res.status(403).json({ error: 'Apenas Administradores ou Coordenadores podem aprovar orçamentos.' });
-    }
+// 5. Aprovação Financeira com Meio de Pagamento + Separação Contábil Estrita (Transacional)
+app.patch('/api/orcamentos-externos/:id/aprovar', permitirApenas(['admin', 'coordenador']), (req, res) => {
+    const orcamentoId = Number(req.params.id);
+    const usuarioId = Number(req.headers['x-usuario-id'] || 1);
+    const { forma_pagamento_id, parcelas, forma_pagamento, justificativa } = req.body;
 
-    const orcamentoId = req.params.id;
-    const usuarioId = req.headers['x-usuario-id'] || 1;
-    const { forma_pagamento, justificativa } = req.body;
+    const v_fp = forma_pagamento_id && forma_pagamento_id !== '' ? Number(forma_pagamento_id) : null;
+    const v_parcelas = parcelas ? Math.max(1, Number(parcelas)) : 1;
 
-    const queryBusca = `
-        SELECT o.*, 
-               COALESCE(f.nome_fantasia, f.razao_social, 'Prestador Avulso') AS fornecedor_nome,
-               COALESCE(s.nome, 'Manutenção Geral') AS setor_nome
-        FROM orcamentos_externos o
-        LEFT JOIN fornecedores f ON o.fornecedor_id = f.id
-        LEFT JOIN setores s ON o.setor_id = s.id
-        WHERE o.id = ?
-    `;
+    db.beginTransaction((err, conn) => {
+        if (err) return res.status(500).json({ error: err.message });
 
-    db.query(queryBusca, [orcamentoId], (err, rows) => {
-        if (err || rows.length === 0) {
-            return res.status(404).json({ error: 'Orçamento não encontrado.' });
-        }
-
-        const orc = rows[0];
-
-        if (orc.status === 'Aprovado Financeiro') {
-            return res.status(400).json({ error: 'Este orçamento já foi aprovado anteriormente.' });
-        }
-
-        const queryUpdate = `
-            UPDATE orcamentos_externos 
-            SET status = 'Aprovado Financeiro',
-                aprovado_por_id = ?,
-                data_aprovacao = NOW(),
-                justificativa_aprovacao = ?
-            WHERE id = ?
+        const queryBusca = `
+            SELECT o.*, 
+                   COALESCE(f.nome_fantasia, f.razao_social, 'Prestador Avulso') AS fornecedor_nome,
+                   COALESCE(s.nome, 'Manutenção Geral') AS setor_nome
+            FROM orcamentos_externos o
+            LEFT JOIN fornecedores f ON o.fornecedor_id = f.id
+            LEFT JOIN setores s ON o.setor_id = s.id
+            WHERE o.id = ? FOR UPDATE
         `;
 
-        db.query(queryUpdate, [usuarioId, justificativa || 'Aprovado para execução imediata', orcamentoId], (errUp) => {
-            if (errUp) return res.status(500).json({ error: `Erro no banco: ${errUp.message}` });
+        conn.query(queryBusca, [orcamentoId], (errBusca, rows) => {
+            if (errBusca || !rows || rows.length === 0) {
+                return conn.rollback(() => { conn.release(); res.status(404).json({ error: 'Orçamento não encontrado.' }); });
+            }
 
-            // 1. Busca os itens para verificar o que é máquina (OS) e o que é obra pura (Avulso)
-            const queryItens = `
-                SELECT oi.*, c.equipamento_id as eq_chamado 
-                FROM orcamentos_externos_itens oi
-                LEFT JOIN chamados c ON oi.chamado_id = c.id
-                WHERE oi.orcamento_id = ?
+            const orc = rows[0];
+
+            if (orc.status === 'Aprovado Financeiro') {
+                return conn.rollback(() => { conn.release(); res.status(400).json({ error: 'Este orçamento já foi aprovado anteriormente.' }); });
+            }
+
+            const queryUpdate = `
+                UPDATE orcamentos_externos 
+                SET status = 'Aprovado Financeiro',
+                    forma_pagamento_id = ?,
+                    parcelas = ?,
+                    aprovado_por_id = ?,
+                    data_aprovacao = NOW(),
+                    justificativa_aprovacao = ?
+                WHERE id = ?
             `;
 
-            db.query(queryItens, [orcamentoId], (errItens, itens) => {
-                if (!errItens && itens && itens.length > 0) {
-                    
-                    // SOMA APENAS O QUE FOR ESTRUTURAL/PREDIAL (SEM OS E SEM ATIVO)
-                    const itensPrediaisPuros = itens.filter(i => !i.chamado_id && !i.equipamento_id);
-                    const totalPredialReal = itensPrediaisPuros.reduce((acc, it) => acc + Number(it.valor_unitario || 0), 0);
+            conn.query(queryUpdate, [v_fp, v_parcelas, usuarioId, justificativa || 'Aprovado para execução imediata', orcamentoId], (errUp) => {
+                if (errUp) {
+                    return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUp.message }); });
+                }
 
-                    // Só insere em despesas_prediais se houver valor predial real
-                    if (totalPredialReal > 0) {
-                        const queryDespesa = `
-                            INSERT INTO despesas_prediais 
-                            (orcamento_id, setor_id, fornecedor_id, codigo_referencia, categoria, descricao, valor_total, forma_pagamento, data_competencia, status_pagamento, aprovado_por_id)
-                            VALUES (?, ?, ?, ?, 'Manutenção Predial / Obras', ?, ?, ?, CURDATE(), 'Pendente', ?)
-                        `;
-                        const desc = `Serviço Estrutural/Predial: ${orc.fornecedor_nome} (Lote ${orc.codigo_orcamento})`;
+                const queryItens = `
+                    SELECT oi.*, c.equipamento_id AS eq_chamado 
+                    FROM orcamentos_externos_itens oi
+                    LEFT JOIN chamados c ON oi.chamado_id = c.id
+                    WHERE oi.orcamento_id = ?
+                `;
 
-                        db.query(queryDespesa, [
-                            orcamentoId,
-                            orc.setor_id || null,
-                            orc.fornecedor_id,
-                            orc.codigo_orcamento,
-                            desc,
-                            totalPredialReal,
-                            forma_pagamento || orc.observacoes || 'Conforme Proposta Comercial',
-                            usuarioId
-                        ]);
+                conn.query(queryItens, [orcamentoId], (errItens, itens) => {
+                    if (errItens) {
+                        return conn.rollback(() => { conn.release(); res.status(500).json({ error: errItens.message }); });
                     }
 
-                    // 2. Atualiza os chamados e o histórico de cada equipamento
-                    itens.forEach(item => {
+                    const listaItens = itens || [];
+                    const tarefas = [];
+
+                    // 1. Apenas itens estruturais/prediais puros (sem OS e sem ativo) geram Despesa Predial
+                    const itensPrediaisPuros = listaItens.filter(i => !i.chamado_id && !i.equipamento_id && !i.eq_chamado);
+                    const totalPredialReal = itensPrediaisPuros.reduce((acc, it) => acc + Number(it.valor_unitario || 0), 0);
+
+                    if (totalPredialReal > 0) {
+                        tarefas.push(new Promise((resolve, reject) => {
+                            const queryDespesa = `
+                                INSERT INTO despesas_prediais 
+                                (orcamento_id, setor_id, fornecedor_id, codigo_referencia, categoria, descricao, valor_total, forma_pagamento, forma_pagamento_id, data_competencia, status_pagamento, aprovado_por_id)
+                                VALUES (?, ?, ?, ?, 'Manutenção Predial / Obras', ?, ?, ?, ?, CURDATE(), 'Pendente', ?)
+                            `;
+                            const desc = `Serviço Estrutural/Predial: ${orc.fornecedor_nome} (Lote ${orc.codigo_orcamento})`;
+
+                            conn.query(queryDespesa, [
+                                orcamentoId,
+                                orc.setor_id || null,
+                                orc.fornecedor_id,
+                                orc.codigo_orcamento,
+                                desc,
+                                totalPredialReal,
+                                forma_pagamento || orc.observacoes || 'Conforme Autorização Financeira',
+                                v_fp,
+                                usuarioId
+                            ], (errDp) => (errDp ? reject(errDp) : resolve()));
+                        }));
+                    }
+
+                    // 2. Apropria custos nas OSs e no Prontuário de cada Equipamento
+                    listaItens.forEach(item => {
+                        const valorItem = Number(item.valor_unitario) || 0;
+
                         if (item.chamado_id) {
-                            db.query(`UPDATE chamados SET custo_servico = ?, fornecedor_id = ?, status = 'Em Atendimento' WHERE id = ?`, 
-                                [Number(item.valor_unitario) || 0, orc.fornecedor_id, item.chamado_id]);
-                            
-                            db.query(
-                                `INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro) VALUES (?, 'Sistema', ?, 'Em Atendimento', NOW())`,
-                                [item.chamado_id, `[ORÇAMENTO APROVADO] Lote ${orc.codigo_orcamento} aprovado. Serviço autorizado.`]
-                            );
+                            tarefas.push(new Promise((resolve, reject) => {
+                                conn.query(
+                                    `UPDATE chamados SET custo_servico = ?, fornecedor_id = ?, status = 'Em Atendimento' WHERE id = ?`,
+                                    [valorItem, orc.fornecedor_id, item.chamado_id],
+                                    (errCh) => {
+                                        if (errCh) return reject(errCh);
+                                        conn.query(
+                                            `INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro) VALUES (?, 'Financeiro', ?, 'Em Atendimento', NOW())`,
+                                            [item.chamado_id, `✅ [ORÇAMENTO APROVADO] Lote ${orc.codigo_orcamento} aprovado (${v_parcelas}x) — R$ ${valorItem.toFixed(2)}. Serviço autorizado.`],
+                                            (errH) => (errH ? reject(errH) : resolve())
+                                        );
+                                    }
+                                );
+                            }));
                         }
 
                         const equipId = item.equipamento_id || item.eq_chamado;
-                        const valorItem = Number(item.valor_unitario) || 0;
-
                         if (equipId) {
-                            const descLog = `Orçamento Aprovado: ${orc.codigo_orcamento} | ${item.item_titulo || 'Manutenção'} - Prestador: ${orc.fornecedor_nome} (R$ ${valorItem.toFixed(2)})`;
-                            const queryHistoricoAtivo = `
-                                INSERT INTO equipamentos_historico 
-                                (equipamento_id, descricao_log, tecnico_nome, status_anterior, status_novo, data_movimentacao)
-                                VALUES (?, ?, 'Sistema', 'Em Manutenção', 'Aprovado Orçamento', NOW())
-                            `;
-                            db.query(queryHistoricoAtivo, [equipId, descLog]);
+                            tarefas.push(new Promise((resolve, reject) => {
+                                const descLog = `Orçamento Aprovado: ${orc.codigo_orcamento} | ${item.item_titulo || 'Manutenção Externa'} — Prestador: ${orc.fornecedor_nome} (R$ ${valorItem.toFixed(2)})`;
+                                conn.query(
+                                    `INSERT INTO equipamentos_historico (equipamento_id, descricao_log, tecnico_nome, status_anterior, status_novo, data_movimentacao)
+                                     VALUES (?, ?, 'Financeiro', 'Em Manutenção', 'Aprovado Orçamento', NOW())`,
+                                    [equipId, descLog],
+                                    (errEqH) => (errEqH ? reject(errEqH) : resolve())
+                                );
+                            }));
                         }
                     });
-                }
-            });
 
-            return res.json({ 
-                success: true, 
-                message: `Orçamento ${orc.codigo_orcamento} aprovado com conformidade contábil (sem duplicação)! 💰✅` 
+                    Promise.all(tarefas)
+                        .then(() => {
+                            conn.commit((errCommit) => {
+                                if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
+                                conn.release();
+                                res.json({
+                                    success: true,
+                                    message: `Orçamento ${orc.codigo_orcamento} aprovado e vinculado ao meio de pagamento! 💰✅`
+                                });
+                            });
+                        })
+                        .catch((errTask) => {
+                            conn.rollback(() => { conn.release(); res.status(500).json({ error: errTask.message }); });
+                        });
+                });
             });
         });
     });
 });
 
-// 6. Atualizar orçamento existente (Misto ou Lote)
-app.put('/api/orcamentos-externos/:id', uploadOrcamento.single('anexo'), (req, res) => {
-    const nivel = (req.headers['x-usuario-nivel'] || '').toLowerCase().trim();
-    if (!['admin', 'coordenador'].includes(nivel)) {
-        return res.status(403).json({ error: 'Acesso não autorizado.' });
-    }
+// 6. Vincular Nota Fiscal diretamente ao Orçamento Externo (pós-aprovação)
+app.patch('/api/orcamentos-externos/:id/vincular-nf', permitirApenas(['admin', 'coordenador']), (req, res) => {
+    const orcamentoId = Number(req.params.id);
+    const { nota_fiscal_id, nota_fiscal_numero } = req.body;
 
-    const orcamentoId = req.params.id;
-    const fornecedor_id = req.body.fornecedor_id;
-    const setor_id = req.body.setor_id || null;
-    const observacoes = req.body.observacoes || null;
+    const v_nf_id = nota_fiscal_id && nota_fiscal_id !== '' ? Number(nota_fiscal_id) : null;
+    const v_nf_num = nota_fiscal_numero ? String(nota_fiscal_numero).trim() : null;
+
+    db.beginTransaction((err, conn) => {
+        if (err) return res.status(500).json({ error: err.message });
+
+        conn.query(
+            `UPDATE orcamentos_externos SET nota_fiscal_id = ?, nota_fiscal_numero = ? WHERE id = ?`,
+            [v_nf_id, v_nf_num, orcamentoId],
+            (errUp) => {
+                if (errUp) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUp.message }); });
+
+                if (v_nf_id) {
+                    conn.query(
+                        `UPDATE notas_fiscais SET orcamento_externo_id = ? WHERE id = ?`,
+                        [orcamentoId, v_nf_id],
+                        () => {
+                            conn.commit((errCommit) => {
+                                if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
+                                conn.release();
+                                res.json({ success: true, message: 'Nota Fiscal vinculada ao orçamento com sucesso! 🧾✅' });
+                            });
+                        }
+                    );
+                } else {
+                    conn.commit((errCommit) => {
+                        if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
+                        conn.release();
+                        res.json({ success: true, message: 'Referência fiscal atualizada!' });
+                    });
+                }
+            }
+        );
+    });
+});
+
+// 7. Atualizar orçamento existente (Misto ou Lote) - Transacional
+app.put('/api/orcamentos-externos/:id', permitirApenas(['admin', 'coordenador']), uploadOrcamento.single('anexo'), (req, res) => {
+    const orcamentoId = Number(req.params.id);
+    const { fornecedor_id, setor_id, observacoes } = req.body;
     let itens = [];
 
     try {
         itens = typeof req.body.itens === 'string' ? JSON.parse(req.body.itens) : (req.body.itens || []);
-    } catch (e) {
+    } catch {
         return res.status(400).json({ error: 'Formato de itens inválido na requisição.' });
     }
 
@@ -7525,74 +8067,92 @@ app.put('/api/orcamentos-externos/:id', uploadOrcamento.single('anexo'), (req, r
         return res.status(400).json({ error: 'Fornecedor e itens são obrigatórios para atualização.' });
     }
 
-    const queryVerifica = `SELECT status FROM orcamentos_externos WHERE id = ?`;
-    db.query(queryVerifica, [orcamentoId], (errV, rowsV) => {
-        if (errV || rowsV.length === 0) {
-            return res.status(404).json({ error: 'Orçamento não encontrado.' });
-        }
+    const v_fornecedor = Number(fornecedor_id);
+    const v_setor = setor_id && setor_id !== "" && setor_id !== "null" ? Number(setor_id) : null;
+    const anexoUrlNovo = req.file ? `/uploads/orcamentos/${req.file.filename}` : null;
+    const valorTotal = itens.reduce((acc, it) => acc + (Number(it.valor_unitario) || 0), 0);
 
-        if (rowsV[0].status === 'Aprovado Financeiro') {
-            return res.status(400).json({ error: 'Não é permitido editar um orçamento que já foi Aprovado pelo Financeiro.' });
-        }
+    const temOS = itens.some(i => i.chamado_id);
+    const temAvulso = itens.some(i => !i.chamado_id);
+    const tipoOrcamento = temOS && temAvulso ? 'misto' : (temOS ? 'os' : 'avulso');
 
-        const anexoUrlNovo = req.file ? `/uploads/orcamentos/${req.file.filename}` : null;
-        const valorTotal = itens.reduce((acc, it) => acc + (Number(it.valor_unitario) || 0), 0);
+    db.beginTransaction((err, conn) => {
+        if (err) return res.status(500).json({ error: err.message });
 
-        const temOS = itens.some(i => i.chamado_id);
-        const temAvulso = itens.some(i => !i.chamado_id);
-        const tipoOrcamento = temOS && temAvulso ? 'misto' : (temOS ? 'os' : 'avulso');
-
-        let queryMestre = `
-            UPDATE orcamentos_externos 
-            SET fornecedor_id = ?, setor_id = ?, valor_total = ?, tipo_orcamento = ?, observacoes = ?
-        `;
-        const paramsMestre = [fornecedor_id, setor_id, valorTotal, tipoOrcamento, observacoes];
-
-        if (anexoUrlNovo) {
-            queryMestre += `, anexo_url = ?`;
-            paramsMestre.push(anexoUrlNovo);
-        }
-
-        queryMestre += ` WHERE id = ?`;
-        paramsMestre.push(orcamentoId);
-
-        db.query(queryMestre, paramsMestre, (errUp) => {
-            if (errUp) {
-                console.error("❌ Erro ao atualizar orçamento mestre:", errUp.message);
-                return res.status(500).json({ error: `Erro no banco: ${errUp.message}` });
+        conn.query(`SELECT status FROM orcamentos_externos WHERE id = ? FOR UPDATE`, [orcamentoId], (errV, rowsV) => {
+            if (errV || !rowsV || rowsV.length === 0) {
+                return conn.rollback(() => { conn.release(); res.status(404).json({ error: 'Orçamento não encontrado.' }); });
             }
 
-            db.query(`DELETE FROM orcamentos_externos_itens WHERE orcamento_id = ?`, [orcamentoId], (errDel) => {
-                if (errDel) {
-                    console.error("⚠️ Erro ao limpar itens antigos para edição:", errDel.message);
+            if (rowsV[0].status === 'Aprovado Financeiro') {
+                return conn.rollback(() => { conn.release(); res.status(400).json({ error: 'Não é permitido editar um orçamento que já foi Aprovado pelo Financeiro.' }); });
+            }
+
+            const queryMestre = `
+                UPDATE orcamentos_externos 
+                SET fornecedor_id = ?,
+                    setor_id = ?,
+                    valor_total = ?,
+                    tipo_orcamento = ?,
+                    observacoes = ?,
+                    anexo_url = COALESCE(?, anexo_url)
+                WHERE id = ?
+            `;
+
+            conn.query(queryMestre, [v_fornecedor, v_setor, valorTotal, tipoOrcamento, observacoes || null, anexoUrlNovo, orcamentoId], (errUp) => {
+                if (errUp) {
+                    return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUp.message }); });
                 }
 
-                itens.forEach((item) => {
-                    const queryItem = `
-                        INSERT INTO orcamentos_externos_itens 
-                        (orcamento_id, chamado_id, item_titulo, setor_id, equipamento_id, descricao_proposta, valor_unitario)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                    `;
+                conn.query(`DELETE FROM orcamentos_externos_itens WHERE orcamento_id = ?`, [orcamentoId], (errDel) => {
+                    if (errDel) {
+                        return conn.rollback(() => { conn.release(); res.status(500).json({ error: errDel.message }); });
+                    }
 
-                    db.query(queryItem, [
+                    const valuesItens = itens.map(item => [
                         orcamentoId,
-                        item.chamado_id || null,
+                        item.chamado_id ? Number(item.chamado_id) : null,
                         item.item_titulo || (item.chamado_id ? `OS #${item.chamado_id} - ${item.equipamento_nome || ''}` : 'Serviço Predial / Avulso'),
-                        item.setor_id || setor_id || null,
-                        item.equipamento_id || null,
+                        item.setor_id ? Number(item.setor_id) : v_setor,
+                        item.equipamento_id ? Number(item.equipamento_id) : null,
                         item.descricao_proposta || '',
                         Number(item.valor_unitario) || 0
                     ]);
 
-                    if (item.chamado_id) {
-                        db.query(
-                            `UPDATE chamados SET custo_servico = ?, fornecedor_id = ? WHERE id = ?`,
-                            [Number(item.valor_unitario) || 0, fornecedor_id, item.chamado_id]
-                        );
-                    }
-                });
+                    const queryItens = `
+                        INSERT INTO orcamentos_externos_itens 
+                        (orcamento_id, chamado_id, item_titulo, setor_id, equipamento_id, descricao_proposta, valor_unitario)
+                        VALUES ?
+                    `;
 
-                return res.json({ success: true, message: 'Orçamento atualizado com sucesso!' });
+                    conn.query(queryItens, [valuesItens], (errItens) => {
+                        if (errItens) {
+                            return conn.rollback(() => { conn.release(); res.status(500).json({ error: errItens.message }); });
+                        }
+
+                        const tarefasOS = itens
+                            .filter(item => item.chamado_id)
+                            .map(item => new Promise((resolve, reject) => {
+                                conn.query(
+                                    `UPDATE chamados SET custo_servico = ?, fornecedor_id = ? WHERE id = ?`,
+                                    [Number(item.valor_unitario) || 0, v_fornecedor, Number(item.chamado_id)],
+                                    (errCh) => (errCh ? reject(errCh) : resolve())
+                                );
+                            }));
+
+                        Promise.all(tarefasOS)
+                            .then(() => {
+                                conn.commit((errCommit) => {
+                                    if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
+                                    conn.release();
+                                    res.json({ success: true, message: 'Orçamento atualizado com sucesso!' });
+                                });
+                            })
+                            .catch((errTask) => {
+                                conn.rollback(() => { conn.release(); res.status(500).json({ error: errTask.message }); });
+                            });
+                    });
+                });
             });
         });
     });
@@ -8709,5 +9269,257 @@ app.post('/api/push/modo-folga', (req, res) => {
     });
 });
 
+// =========================================================================
+// FECHAMENTO DE LOTE DE COMPRAS NO CARTÃO & PROJEÇÃO DE PARCELAS
+// =========================================================================
+
+function calcularVencimentoParcelaCartao(dataCompraStr, diaFechamento, diaVencimento, indiceParcelaZeroBased) {
+    const [anoStr, mesStr, diaStr] = dataCompraStr.split('-');
+    const ano = Number(anoStr);
+    const mes = Number(mesStr) - 1; // 0-11
+    const dia = Number(diaStr);
+
+    const dFech = Number(diaFechamento) || 10;
+    const dVenc = Number(diaVencimento) || 17;
+
+    // Se comprou no dia do fechamento ou depois, já vai para o ciclo seguinte (+1 mês)
+    let deslocamentoMes = dia >= dFech ? 1 : 0;
+    // Se o dia de vencimento é menor que o fechamento (ex: fecha 25, vence 05), vence no mês seguinte ao fechamento
+    if (dVenc < dFech) {
+        deslocamentoMes += 1;
+    }
+
+    const alvo = new Date(ano, mes + deslocamentoMes + indiceParcelaZeroBased, 1);
+    const ultimoDiaMesAlvo = new Date(alvo.getFullYear(), alvo.getMonth() + 1, 0).getDate();
+    const diaFinal = Math.min(dVenc, ultimoDiaMesAlvo);
+
+    const y = alvo.getFullYear();
+    const m = String(alvo.getMonth() + 1).padStart(2, '0');
+    const d = String(diaFinal).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+}
+
+// 1. Fechar Lote de Solicitações Compradas no Cartão
+app.post('/api/solicitacoes-compra/fechar-lote', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
+    const {
+        forma_pagamento_id,
+        data_compra,
+        parcelas,
+        fornecedor_lote,
+        observacao_lote,
+        itens_lote // [{ solicitacao_id, valor_real }]
+    } = req.body;
+
+    if (!forma_pagamento_id || !data_compra || !Array.isArray(itens_lote) || itens_lote.length === 0) {
+        return res.status(400).json({ error: 'Selecione o cartão/meio de pagamento, a data da compra e ao menos 1 solicitação.' });
+    }
+
+    const totalParcelas = Math.max(1, Number(parcelas) || 1);
+    const loteCodigo = `LOTE-${data_compra.replace(/-/g, '')}-${Date.now().toString().slice(-4)}`;
+
+    db.beginTransaction((err, conn) => {
+        if (err) return res.status(500).json({ error: err.message });
+
+        conn.query('SELECT * FROM formas_pagamento WHERE id = ?', [Number(forma_pagamento_id)], (errFp, rowsFp) => {
+            if (errFp || !rowsFp || rowsFp.length === 0) {
+                return conn.rollback(() => { conn.release(); res.status(404).json({ error: 'Cartão / Meio de pagamento não encontrado.' }); });
+            }
+
+            const cartao = rowsFp[0];
+            const ids = itens_lote.map(i => Number(i.solicitacao_id));
+
+            const sqlBuscaSc = `
+                SELECT sc.*, 
+                       COALESCE(f.nome_fantasia, 'Compra Cartão') AS fornecedor_nome,
+                       COALESCE(e_sc.nome, e_ch.nome) AS ativo_nome,
+                       COALESCE(e_sc.patrimonio, e_ch.patrimonio) AS ativo_patrimonio,
+                       CONCAT_WS(' > ', sav.nome, sp.nome, s.nome) AS setor_completo,
+                       (SELECT GROUP_CONCAT(CONCAT(sci.quantidade, 'x ', sci.descricao) SEPARATOR ' | ')
+                        FROM solicitacoes_compra_itens sci WHERE sci.solicitacao_id = sc.id) AS resumo_itens,
+                       (SELECT IFNULL(SUM(sci.quantidade * sci.valor_estimado), 0)
+                        FROM solicitacoes_compra_itens sci WHERE sci.solicitacao_id = sc.id) AS valor_estimado_total
+                FROM solicitacoes_compra sc
+                LEFT JOIN fornecedores f ON sc.fornecedor_id = f.id
+                LEFT JOIN chamados c ON sc.chamado_id = c.id
+                LEFT JOIN equipamentos e_sc ON sc.equipamento_id = e_sc.id
+                LEFT JOIN equipamentos e_ch ON c.equipamento_id = e_ch.id
+                LEFT JOIN setores s ON COALESCE(sc.setor_id, c.setor_id, e_sc.setor_id, e_ch.setor_id) = s.id
+                LEFT JOIN setores sp ON s.setor_pai_id = sp.id
+                LEFT JOIN setores sav ON sp.setor_pai_id = sav.id
+                WHERE sc.id IN (?)
+            `;
+
+            conn.query(sqlBuscaSc, [ids], (errSc, rowsSc) => {
+                if (errSc || !rowsSc || rowsSc.length === 0) {
+                    return conn.rollback(() => { conn.release(); res.status(400).json({ error: 'Solicitações selecionadas não encontradas.' }); });
+                }
+
+                const parcelasParaInserir = [];
+                const tarefasUpdate = rowsSc.map(sc => new Promise((resolve, reject) => {
+                    const itemInformado = itens_lote.find(x => Number(x.solicitacao_id) === Number(sc.id));
+                    const valorFinalSc = itemInformado && Number(itemInformado.valor_real) > 0
+                        ? Number(itemInformado.valor_real)
+                        : (Number(sc.valor_real) || Number(sc.valor_estimado_total) || 0);
+
+                    const fornecedorTexto = (fornecedor_lote && fornecedor_lote.trim())
+                        ? fornecedor_lote.trim()
+                        : sc.fornecedor_nome;
+
+                    const localSetor = sc.setor_completo || (sc.finalidade === 'Estoque' ? 'Almoxarifado / Reposição de Estoque' : 'Hospital Domingos Lourenço');
+                    const infoAtivo = sc.ativo_nome
+                        ? ` [Ativo: ${sc.ativo_nome}${sc.ativo_patrimonio ? ` • PAT ${sc.ativo_patrimonio}` : ''}]`
+                        : '';
+                    const destinoTexto = `${localSetor}${infoAtivo}`;
+
+                    const resumoTexto = sc.resumo_itens || sc.motivo || `OC #${sc.id}`;
+
+                    // Gera as N parcelas desta OC com vencimento calculado pelo ciclo do cartão
+                    const valorBaseParcela = Math.floor((valorFinalSc / totalParcelas) * 100) / 100;
+                    const diferencaCentavos = Number((valorFinalSc - valorBaseParcela * totalParcelas).toFixed(2));
+
+                    for (let p = 0; p < totalParcelas; p++) {
+                        const vParc = p === 0 ? Number((valorBaseParcela + diferencaCentavos).toFixed(2)) : valorBaseParcela;
+                        const vencimento = calcularVencimentoParcelaCartao(
+                            data_compra,
+                            cartao.dia_fechamento,
+                            cartao.dia_vencimento,
+                            p
+                        );
+
+                        parcelasParaInserir.push([
+                            loteCodigo,
+                            sc.id,
+                            Number(forma_pagamento_id),
+                            fornecedorTexto,
+                            destinoTexto,
+                            `OC #${sc.id}: ${resumoTexto.slice(0, 180)}`,
+                            data_compra,
+                            p + 1,
+                            totalParcelas,
+                            vParc,
+                            vencimento,
+                            'Aberta'
+                        ]);
+                    }
+
+                    const sqlUp = `
+                        UPDATE solicitacoes_compra
+                        SET status = 'Comprado',
+                            valor_real = ?,
+                            forma_pagamento_id = ?,
+                            parcelas = ?,
+                            lote_compra_codigo = ?,
+                            data_compra = ?,
+                            observacao_financeiro = COALESCE(NULLIF(?, ''), observacao_financeiro)
+                        WHERE id = ?
+                    `;
+
+                    conn.query(sqlUp, [
+                        valorFinalSc,
+                        Number(forma_pagamento_id),
+                        totalParcelas,
+                        loteCodigo,
+                        data_compra,
+                        observacao_lote || '',
+                        sc.id
+                    ], (errUp) => {
+                        if (errUp) return reject(errUp);
+
+                        if (sc.chamado_id) {
+                            const msgOs = `💳 [COMPRA EFETUADA EM LOTE] OC #${sc.id} fechada no ${cartao.nome} (${totalParcelas}x) — Lote ${loteCodigo}.`;
+                            conn.query(
+                                `INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro) VALUES (?, 'Compras / Financeiro', ?, 'Em Atendimento', NOW())`,
+                                [sc.chamado_id, msgOs],
+                                () => resolve()
+                            );
+                        } else {
+                            resolve();
+                        }
+                    });
+                }));
+
+                Promise.all(tarefasUpdate)
+                    .then(() => {
+                        const sqlInsParcelas = `
+                            INSERT INTO cartao_parcelas
+                            (lote_compra_codigo, solicitacao_compra_id, forma_pagamento_id, fornecedor_nome, setor_destino, descricao_resumo, data_compra, numero_parcela, total_parcelas, valor_parcela, data_vencimento, status_fatura)
+                            VALUES ?
+                        `;
+                        conn.query(sqlInsParcelas, [parcelasParaInserir], (errParc) => {
+                            if (errParc) {
+                                return conn.rollback(() => { conn.release(); res.status(500).json({ error: errParc.message }); });
+                            }
+
+                            conn.commit((errCommit) => {
+                                if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
+                                conn.release();
+                                res.status(201).json({
+                                    success: true,
+                                    lote_codigo: loteCodigo,
+                                    message: `Lote ${loteCodigo} fechado com ${rowsSc.length} solicitação(ões) em ${totalParcelas}x! 💳✅`
+                                });
+                            });
+                        });
+                    })
+                    .catch(errTask => {
+                        conn.rollback(() => { conn.release(); res.status(500).json({ error: errTask.message }); });
+                    });
+            });
+        });
+    });
+});
+
+// 2. Relatório de Lotes Fechados & Cronograma de Parcelas do Cartão
+app.get('/api/fiscal/lotes-cartao', permitirApenas(['admin', 'coordenador']), (req, res) => {
+    const { forma_pagamento_id, data_inicio, data_fim } = req.query;
+
+    let where = 'WHERE 1=1';
+    const params = [];
+
+    if (forma_pagamento_id && forma_pagamento_id !== 'todos') {
+        where += ' AND cp.forma_pagamento_id = ?';
+        params.push(Number(forma_pagamento_id));
+    }
+    if (data_inicio && data_fim) {
+        where += ' AND cp.data_vencimento BETWEEN ? AND ?';
+        params.push(data_inicio, data_fim);
+    }
+
+    const sql = `
+        SELECT 
+            cp.*,
+            COALESCE(
+                NULLIF(CONCAT_WS(' > ', sav.nome, sp.nome, s.nome), ''),
+                cp.setor_destino,
+                'Almoxarifado / Geral'
+            ) AS setor_destino_resolvido,
+            COALESCE(e_sc.nome, e_ch.nome) AS ativo_nome,
+            COALESCE(e_sc.patrimonio, e_ch.patrimonio) AS ativo_patrimonio,
+            fp.nome AS cartao_nome,
+            fp.ultimos_digitos,
+            fp.dia_fechamento,
+            fp.dia_vencimento,
+            sc.chamado_id,
+            sc.finalidade,
+            sc.motivo AS sc_motivo,
+            sc.valor_real AS sc_valor_total
+        FROM cartao_parcelas cp
+        JOIN formas_pagamento fp ON cp.forma_pagamento_id = fp.id
+        LEFT JOIN solicitacoes_compra sc ON cp.solicitacao_compra_id = sc.id
+        LEFT JOIN chamados c ON sc.chamado_id = c.id
+        LEFT JOIN equipamentos e_sc ON sc.equipamento_id = e_sc.id
+        LEFT JOIN equipamentos e_ch ON c.equipamento_id = e_ch.id
+        LEFT JOIN setores s ON COALESCE(sc.setor_id, c.setor_id, e_sc.setor_id, e_ch.setor_id) = s.id
+        LEFT JOIN setores sp ON s.setor_pai_id = sp.id
+        LEFT JOIN setores sav ON sp.setor_pai_id = sav.id
+        ${where}
+        ORDER BY cp.data_vencimento ASC, cp.lote_compra_codigo DESC, cp.solicitacao_compra_id ASC, cp.numero_parcela ASC
+    `;
+
+    db.query(sql, params, (err, rows) => {
+        if (err) return res.status(500).json({ error: err.message });
+        res.json(rows || []);
+    });
+});
 const PORT = 3000;
 app.listen(PORT, () => console.log(`🚀 SEC-H rodando na porta ${PORT}`));

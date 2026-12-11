@@ -5,7 +5,8 @@ import { FiMenu, FiChevronLeft, FiChevronDown } from 'react-icons/fi';
 const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
   // Estados de Controle de Submenus
   const [menuAtivosAberto, setMenuAtivosAberto] = useState(false);
-  const [menuSuprimentosAberto, setMenuSuprimentosAberto] = useState(false);
+  const [menuAlmoxarifadoAberto, setMenuAlmoxarifadoAberto] = useState(false);
+  const [menuFiscalAberto, setMenuFiscalAberto] = useState(false);
   const [menuUtilidadesAberto, setMenuUtilidadesAberto] = useState(false);
   const [menuRelatAberto, setMenuRelatAberto] = useState(false);
 
@@ -36,33 +37,40 @@ const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
   const podeVerEquipamentos = isGestao;
   const podeGerenciarEstrutura = isAdmin;
   const podeVerSuprimentos = isGestao;
+  const podeVerFiscal = isGestao;
   const podeVerUtilidades = isGestao;
   const podeVerFiltrosAgua = isAdmin;
   const podeVerRelatorios = isGestao;
   const podeGerenciarUsuarios = isAdmin;
 
-  // Verificadores de submenus ativos (adicionado 'metrologia')
-  const isAtivosActive = location.pathname.includes('equipamentos') || 
-                        location.pathname.includes('tipos-equipamentos') || 
-                        location.pathname.includes('preventivas') || 
-                        location.pathname.includes('metrologia') || 
-                        location.pathname.includes('setores') || 
-                        location.pathname.includes('documentos') ||
-                        location.pathname.includes('orcamentos-externos');
-                        
-  const isSuprimentosActive = location.pathname.includes('estoque') || 
-                             location.pathname.includes('compras') || 
-                             location.pathname.includes('fornecedores') || 
-                             location.pathname.includes('notas-fiscais') || 
-                             location.pathname.includes('locais-estoque');
-                             
-  const isUtilidadesActive = location.pathname.includes('filtros') || 
-                            location.pathname.includes('gases') || 
-                            location.pathname.includes('controle-epi');
-                            
-  const isRelatActive = location.pathname.includes('relatorios') || 
-                        location.pathname.includes('relatorio-filtros') ||
-                        location.pathname.includes('auditoria-fornecedores');
+  // Verificadores de submenus ativos
+  const isAtivosActive =
+    location.pathname.includes('equipamentos') ||
+    location.pathname.includes('tipos-equipamentos') ||
+    location.pathname.includes('preventivas') ||
+    location.pathname.includes('metrologia') ||
+    location.pathname.includes('setores') ||
+    location.pathname.includes('documentos');
+
+  const isAlmoxarifadoActive =
+    location.pathname.includes('estoque') ||
+    location.pathname.includes('locais-estoque') ||
+    location.pathname.includes('fornecedores');
+
+  const isFiscalActive =
+    location.pathname.includes('compras') ||
+    location.pathname.includes('orcamentos-externos') ||
+    location.pathname.includes('notas-fiscais');
+
+  const isUtilidadesActive =
+    location.pathname.includes('filtros') ||
+    location.pathname.includes('gases') ||
+    location.pathname.includes('controle-epi');
+
+  const isRelatActive =
+    location.pathname.includes('relatorios') ||
+    location.pathname.includes('relatorio-filtros') ||
+    location.pathname.includes('auditoria-fornecedores');
 
   // Buscar alertas de manutenções programadas para o dia
   useEffect(() => {
@@ -103,7 +111,9 @@ const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
       if (response.ok) {
         alert("✅ " + data.message);
         setModalConfigAberta(false);
-        setSenhaAtual(''); setNovaSenha(''); setConfirmaSenha('');
+        setSenhaAtual('');
+        setNovaSenha('');
+        setConfirmaSenha('');
       } else {
         alert("❌ " + (data.error || "Erro ao mudar senha"));
       }
@@ -126,16 +136,16 @@ const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
       )}
 
       {sidebarAberta && (
-        <div 
-          onClick={() => setSidebarAberta(false)} 
-          className="fixed inset-0 bg-black/60 z-40 lg:hidden backdrop-blur-xs transition-opacity duration-300" 
+        <div
+          onClick={() => setSidebarAberta(false)}
+          className="fixed inset-0 bg-black/60 z-40 lg:hidden backdrop-blur-xs transition-opacity duration-300"
         />
       )}
 
-      <aside 
+      <aside
         className={`bg-slate-900 h-screen text-slate-300 p-3 flex flex-col shrink-0 border-r border-slate-800 fixed left-0 top-0 z-50 transition-all duration-300 ease-in-out print:hidden ${
-          sidebarAberta 
-            ? 'w-64 translate-x-0 shadow-2xl lg:shadow-none' 
+          sidebarAberta
+            ? 'w-64 translate-x-0 shadow-2xl lg:shadow-none'
             : 'w-0 -translate-x-full lg:translate-x-0 lg:w-16 overflow-hidden'
         }`}
       >
@@ -152,7 +162,7 @@ const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
             </div>
           )}
 
-          <button 
+          <button
             onClick={() => setSidebarAberta(!sidebarAberta)}
             className={`bg-slate-800 text-white p-2 rounded-xl hover:bg-slate-700 transition-all border border-slate-700 ${!sidebarAberta ? 'mx-auto' : ''}`}
             title={sidebarAberta ? "Recolher Menu" : "Expandir Menu"}
@@ -166,9 +176,9 @@ const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
 
           {/* DASHBOARD (ADMIN & COORDENADOR) */}
           {podeVerDashboard && (
-            <Link 
-              to="/" 
-              title="Dashboard" 
+            <Link
+              to="/"
+              title="Dashboard"
               onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
               className={`flex items-center gap-3 p-2.5 rounded-xl font-bold text-sm transition-all ${isActive('/') ? 'bg-blue-600 text-white shadow-lg shadow-blue-900/50' : 'hover:bg-slate-800'}`}
             >
@@ -178,9 +188,9 @@ const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
           )}
 
           {/* CHAMADOS / OS (TODOS) */}
-          <Link 
-            to="/chamados" 
-            title="Chamados / OS" 
+          <Link
+            to="/chamados"
+            title="Chamados / OS"
             onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
             className={`flex items-center gap-3 p-2.5 rounded-xl font-bold text-sm transition-all ${isActive('/chamados') ? 'bg-amber-500 text-white shadow-lg shadow-amber-900/50' : 'hover:bg-slate-800'}`}
           >
@@ -190,13 +200,13 @@ const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
 
           {/* LINHA DO TEMPO OPERACIONAL / DIÁRIO DO PLANTÃO */}
           {podeVerTimeline && (
-            <Link 
-              to="/timeline" 
-              title="Linha do Tempo (Plantão)" 
+            <Link
+              to="/timeline"
+              title="Linha do Tempo (Plantão)"
               onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
               className={`flex items-center gap-3 p-2.5 rounded-xl font-bold text-sm transition-all ${
-                isActive('/timeline') 
-                  ? 'bg-blue-600 text-white shadow-lg shadow-blue-900/50' 
+                isActive('/timeline')
+                  ? 'bg-blue-600 text-white shadow-lg shadow-blue-900/50'
                   : 'hover:bg-slate-800 text-slate-300'
               }`}
             >
@@ -207,9 +217,9 @@ const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
 
           {/* MANUTENÇÃO PLANEJADA (ADMIN, COORDENADOR E TÉCNICO) */}
           {podeVerPlanejadas && (
-            <Link 
-              to="/manutencoes-planejadas" 
-              title="Manutenções Planejadas & Janelas" 
+            <Link
+              to="/manutencoes-planejadas"
+              title="Manutenções Planejadas & Janelas"
               onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
               className={`flex items-center justify-between p-2.5 rounded-xl font-bold text-sm transition-all ${
                 isActive('/manutencoes-planejadas') ? 'bg-blue-600 text-white shadow-lg shadow-blue-900/50' : 'hover:bg-slate-800 text-slate-300'
@@ -219,7 +229,7 @@ const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
                 <span className="text-base shrink-0">📅</span>
                 {sidebarAberta && <span className="truncate">Manutenção Planejada</span>}
               </div>
-              
+
               {totalAlertasPlanejadas > 0 && (
                 sidebarAberta ? (
                   <span className="bg-amber-500 text-white text-[10px] font-black px-2 py-0.5 rounded-full animate-pulse shadow-sm">
@@ -242,7 +252,7 @@ const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
                 <div>
                   <button
                     onClick={() => {
-                      if(!sidebarAberta) setSidebarAberta(true);
+                      if (!sidebarAberta) setSidebarAberta(true);
                       setMenuAtivosAberto(!menuAtivosAberto);
                     }}
                     className={`w-full flex items-center justify-between p-2.5 rounded-xl transition-all font-bold text-sm hover:bg-slate-800 ${isAtivosActive ? 'text-blue-400' : ''}`}
@@ -256,25 +266,17 @@ const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
 
                   {sidebarAberta && (menuAtivosAberto || isAtivosActive) && (
                     <div className="ml-4 mt-1 space-y-1 border-l-2 border-slate-800 pl-2">
-                      <Link 
-                        to="/equipamentos" 
+                      <Link
+                        to="/equipamentos"
                         onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
                         className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/equipamentos') ? 'text-white bg-slate-800' : 'text-slate-400 hover:text-white'}`}
                       >
                         <span>Listar Ativos</span>
                       </Link>
 
-                      <Link 
-                        to="/orcamentos-externos" 
-                        onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
-                        className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/orcamentos-externos') ? 'text-white bg-slate-800' : 'text-slate-400 hover:text-white'}`}
-                      >
-                        <span>Orçamentos Externos</span>
-                      </Link>
-
                       {podeGerenciarEstrutura && (
-                        <Link 
-                          to="/tipos-equipamentos" 
+                        <Link
+                          to="/tipos-equipamentos"
                           onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
                           className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/tipos-equipamentos') ? 'text-white bg-slate-800' : 'text-slate-400 hover:text-white'}`}
                         >
@@ -282,32 +284,32 @@ const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
                         </Link>
                       )}
 
-                      <Link 
-                        to="/preventivas" 
+                      <Link
+                        to="/preventivas"
                         onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
                         className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/preventivas') ? 'text-white bg-slate-800' : 'text-slate-400 hover:text-white'}`}
                       >
                         <span>Preventivas PMOC</span>
                       </Link>
 
-                      {/* ⚖️ NOVO: METROLOGIA & CALIBRAÇÃO (ANVISA / RDC 2) */}
-                      <Link 
-                        to="/metrologia" 
+                      {/* ⚖️ METROLOGIA & CALIBRAÇÃO (ANVISA / RDC 2) */}
+                      <Link
+                        to="/metrologia"
                         onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
                         className={`flex items-center justify-between p-1.5 rounded-lg text-xs font-bold transition-colors ${
-                          isActive('/metrologia') 
-                            ? 'text-white bg-purple-600/90 shadow-sm' 
+                          isActive('/metrologia')
+                            ? 'text-white bg-purple-600/90 shadow-sm'
                             : 'text-purple-300 hover:text-white hover:bg-purple-950/40'
                         }`}
                       >
                         <span className="flex items-center gap-1.5">
-                          <span> </span> Metrologia (ANVISA)
+                          <span>⚖️</span> Metrologia (ANVISA)
                         </span>
                       </Link>
 
                       {podeGerenciarEstrutura && (
-                        <Link 
-                          to="/setores" 
+                        <Link
+                          to="/setores"
                           onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
                           className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/setores') ? 'text-white bg-slate-800' : 'text-slate-400 hover:text-white'}`}
                         >
@@ -316,8 +318,8 @@ const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
                       )}
 
                       {podeGerenciarEstrutura && (
-                        <Link 
-                          to="/documentos" 
+                        <Link
+                          to="/documentos"
                           onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
                           className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/documentos') ? 'text-white bg-slate-800' : 'text-slate-400 hover:text-white'}`}
                         >
@@ -329,70 +331,108 @@ const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
                 </div>
               )}
 
+              {/* ============================================================= */}
+              {/* SEÇÃO 1: ALMOXARIFADO (OPERAÇÃO FÍSICA DE INSUMOS)            */}
+              {/* ============================================================= */}
               {sidebarAberta && <div className="text-[9px] font-black text-slate-500 uppercase tracking-widest px-3 pt-3 pb-1">Suprimentos</div>}
 
-              {/* ALMOXARIFADO & COMPRAS */}
               {podeVerSuprimentos && (
                 <div>
                   <button
                     onClick={() => {
-                      if(!sidebarAberta) setSidebarAberta(true);
-                      setMenuSuprimentosAberto(!menuSuprimentosAberto);
+                      if (!sidebarAberta) setSidebarAberta(true);
+                      setMenuAlmoxarifadoAberto(!menuAlmoxarifadoAberto);
                     }}
-                    className={`w-full flex items-center justify-between p-2.5 rounded-xl transition-all font-bold text-sm hover:bg-slate-800 ${isSuprimentosActive ? 'text-blue-400' : ''}`}
+                    className={`w-full flex items-center justify-between p-2.5 rounded-xl transition-all font-bold text-sm hover:bg-slate-800 ${isAlmoxarifadoActive ? 'text-blue-400' : ''}`}
                   >
-                    <div className="flex items-center gap-2.5 min-w-0 pr-1">
+                    <div className="flex items-center gap-3 min-w-0">
                       <span className="text-base shrink-0">📦</span>
-                      {sidebarAberta && (
-                        <span className="truncate text-xs font-black uppercase tracking-tight">
-                          Almoxarifado / Compras
-                        </span>
-                      )}
+                      {sidebarAberta && <span className="truncate">Almoxarifado</span>}
                     </div>
                     {sidebarAberta && (
-                      <FiChevronDown 
-                        className={`shrink-0 transition-transform duration-200 ${menuSuprimentosAberto || isSuprimentosActive ? 'rotate-180' : ''}`} 
-                        size={14} 
+                      <FiChevronDown
+                        className={`shrink-0 transition-transform duration-200 ${menuAlmoxarifadoAberto || isAlmoxarifadoActive ? 'rotate-180' : ''}`}
+                        size={14}
                       />
                     )}
                   </button>
 
-                  {sidebarAberta && (menuSuprimentosAberto || isSuprimentosActive) && (
+                  {sidebarAberta && (menuAlmoxarifadoAberto || isAlmoxarifadoActive) && (
                     <div className="ml-4 mt-1 space-y-1 border-l-2 border-slate-800 pl-2">
-                      <Link 
-                        to="/solicitacoes-compra" 
-                        onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
-                        className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/solicitacoes-compra') ? 'text-white bg-slate-800' : 'text-slate-400 hover:text-white'}`}
-                      >
-                        <span>Solicitações / Compras</span>
-                      </Link>
-                      <Link 
-                        to="/estoque" 
+                      <Link
+                        to="/estoque"
                         onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
                         className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/estoque') ? 'text-white bg-slate-800' : 'text-slate-400 hover:text-white'}`}
                       >
                         <span>Estoque Insumos</span>
                       </Link>
-                      <Link 
-                        to="/locais-estoque" 
+                      <Link
+                        to="/locais-estoque"
                         onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
                         className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/locais-estoque') ? 'text-white bg-slate-800' : 'text-slate-400 hover:text-white'}`}
                       >
                         <span>Locais de Estoque</span>
                       </Link>
-                      <Link 
-                        to="/notas-fiscais" 
-                        onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
-                        className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/notas-fiscais') ? 'text-white bg-slate-800' : 'text-slate-400 hover:text-white'}`}
-                      >
-                        <span>Notas & Boletos</span>
-                      </Link>
-                      <Link 
-                        to="/fornecedores" 
+                      <Link
+                        to="/fornecedores"
                         onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
                         className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/fornecedores') ? 'text-white bg-slate-800' : 'text-slate-400 hover:text-white'}`}
                       >
                         <span>Fornecedores</span>
+                      </Link>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* ============================================================= */}
+              {/* SEÇÃO 2: MÓDULO FISCAL & COMPRAS (SOLICITAÇÕES, ORÇ. E NFs)   */}
+              {/* ============================================================= */}
+              {sidebarAberta && <div className="text-[9px] font-black text-slate-500 uppercase tracking-widest px-3 pt-3 pb-1">Financeiro & Aquisições</div>}
+
+              {podeVerFiscal && (
+                <div>
+                  <button
+                    onClick={() => {
+                      if (!sidebarAberta) setSidebarAberta(true);
+                      setMenuFiscalAberto(!menuFiscalAberto);
+                    }}
+                    className={`w-full flex items-center justify-between p-2.5 rounded-xl transition-all font-bold text-sm hover:bg-slate-800 ${isFiscalActive ? 'text-emerald-400' : ''}`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="text-base shrink-0">💰</span>
+                      {sidebarAberta && <span className="truncate">Fiscal & Compras</span>}
+                    </div>
+                    {sidebarAberta && (
+                      <FiChevronDown
+                        className={`shrink-0 transition-transform duration-200 ${menuFiscalAberto || isFiscalActive ? 'rotate-180' : ''}`}
+                        size={14}
+                      />
+                    )}
+                  </button>
+
+                  {sidebarAberta && (menuFiscalAberto || isFiscalActive) && (
+                    <div className="ml-4 mt-1 space-y-1 border-l-2 border-emerald-900/60 pl-2">
+                      <Link
+                        to="/solicitacoes-compra"
+                        onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
+                        className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/solicitacoes-compra') ? 'text-white bg-emerald-600/90 shadow-sm' : 'text-slate-400 hover:text-white'}`}
+                      >
+                        <span>Solicitações / Compras</span>
+                      </Link>
+                      <Link
+                        to="/orcamentos-externos"
+                        onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
+                        className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/orcamentos-externos') ? 'text-white bg-emerald-600/90 shadow-sm' : 'text-slate-400 hover:text-white'}`}
+                      >
+                        <span>Orçamentos Externos</span>
+                      </Link>
+                      <Link
+                        to="/notas-fiscais"
+                        onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
+                        className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/notas-fiscais') ? 'text-white bg-emerald-600/90 shadow-sm' : 'text-slate-400 hover:text-white'}`}
+                      >
+                        <span>Notas & Boletos</span>
                       </Link>
                     </div>
                   )}
@@ -406,7 +446,7 @@ const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
                 <div>
                   <button
                     onClick={() => {
-                      if(!sidebarAberta) setSidebarAberta(true);
+                      if (!sidebarAberta) setSidebarAberta(true);
                       setMenuUtilidadesAberto(!menuUtilidadesAberto);
                     }}
                     className={`w-full flex items-center justify-between p-2.5 rounded-xl transition-all font-bold text-sm hover:bg-slate-800 ${isUtilidadesActive ? 'text-blue-400' : ''}`}
@@ -420,23 +460,23 @@ const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
 
                   {sidebarAberta && (menuUtilidadesAberto || isUtilidadesActive) && (
                     <div className="ml-4 mt-1 space-y-1 border-l-2 border-slate-800 pl-2">
-                      <Link 
-                        to="/controle-epi" 
+                      <Link
+                        to="/controle-epi"
                         onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
                         className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/controle-epi') ? 'text-white bg-emerald-600' : 'text-slate-400 hover:text-white'}`}
                       >
                         <span>Entrega de EPIs</span>
                       </Link>
-                      <Link 
-                        to="/gases" 
+                      <Link
+                        to="/gases"
                         onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
                         className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/gases') ? 'text-white bg-slate-800' : 'text-slate-400 hover:text-white'}`}
                       >
                         <span>Gases Medicinais</span>
                       </Link>
                       {podeVerFiltrosAgua && (
-                        <Link 
-                          to="/filtros" 
+                        <Link
+                          to="/filtros"
                           onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
                           className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/filtros') ? 'text-white bg-slate-800' : 'text-slate-400 hover:text-white'}`}
                         >
@@ -455,7 +495,7 @@ const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
                 <div>
                   <button
                     onClick={() => {
-                      if(!sidebarAberta) setSidebarAberta(true);
+                      if (!sidebarAberta) setSidebarAberta(true);
                       setMenuRelatAberto(!menuRelatAberto);
                     }}
                     className={`w-full flex items-center justify-between p-2.5 rounded-xl transition-all font-bold text-sm hover:bg-slate-800 ${isRelatActive ? 'text-blue-400' : ''}`}
@@ -469,36 +509,36 @@ const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
 
                   {sidebarAberta && (menuRelatAberto || isRelatActive) && (
                     <div className="ml-4 mt-1 space-y-1 border-l-2 border-slate-800 pl-2">
-                      <Link 
-                        to="/relatorios/inventario" 
+                      <Link
+                        to="/relatorios/inventario"
                         onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
                         className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/relatorios/inventario') ? 'text-white bg-slate-800' : 'text-slate-400 hover:text-white'}`}
                       >
                         <span>Inventário Geral</span>
                       </Link>
-                      <Link 
-                        to="/relatorios/custos-setor" 
+                      <Link
+                        to="/relatorios/custos-setor"
                         onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
                         className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/relatorios/custos-setor') ? 'text-white bg-slate-800' : 'text-slate-400 hover:text-white'}`}
                       >
                         <span>Custos por Setor</span>
                       </Link>
-                      <Link 
-                        to="/relatorios/fornecedores" 
+                      <Link
+                        to="/relatorios/fornecedores"
                         onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
                         className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/relatorios/fornecedores') ? 'text-white bg-slate-800' : 'text-slate-400 hover:text-white'}`}
                       >
                         <span>Auditoria Fornecedores</span>
                       </Link>
-                      <Link 
-                        to="/relatorios/estoque-local" 
+                      <Link
+                        to="/relatorios/estoque-local"
                         onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
                         className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/relatorios/estoque-local') ? 'text-white bg-slate-800' : 'text-slate-400 hover:text-white'}`}
                       >
                         <span>Balanço Estoque</span>
                       </Link>
-                      <Link 
-                        to="/relatorios/chamados-setor" 
+                      <Link
+                        to="/relatorios/chamados-setor"
                         onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
                         className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/relatorios/chamados-setor') ? 'text-white bg-slate-800' : 'text-slate-400 hover:text-white'}`}
                       >
@@ -511,9 +551,9 @@ const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
 
               {/* USUÁRIOS (EXCLUSIVO ADMIN) */}
               {podeGerenciarUsuarios && (
-                <Link 
-                  to="/usuarios" 
-                  title="Usuários" 
+                <Link
+                  to="/usuarios"
+                  title="Usuários"
                   onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
                   className={`flex items-center gap-3 p-2.5 rounded-xl font-bold text-sm transition-all ${isActive('/usuarios') ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-900/50' : 'hover:bg-slate-800'}`}
                 >
@@ -539,7 +579,7 @@ const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
                 {user?.nome?.charAt(0)}
               </div>
             )}
-            
+
             <div className={`mt-2 pt-2 border-t border-slate-700/50 flex ${sidebarAberta ? 'justify-around' : 'flex-col gap-2'} items-center`}>
               <button onClick={() => setModalConfigAberta(true)} title="Configurações" className="text-slate-500 hover:text-blue-400 transition-colors text-base">⚙️</button>
               <button onClick={onLogout} title="Sair" className="text-[10px] font-black text-red-400 hover:text-red-300 uppercase tracking-tighter transition-all">
