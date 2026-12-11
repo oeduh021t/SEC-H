@@ -42,6 +42,12 @@ export default function NotasFiscais() {
   const [boletosNota, setBoletosNota] = useState([]);
   const [itensNota, setItensNota] = useState([]);
 
+  // Seleção Múltipla de Solicitações de Compra / Lote no Lançamento da Nota
+  const [solicitacoesSelecionadasIds, setSolicitacoesSelecionadasIds] = useState([]);
+  const [loteFiltroModal, setLoteFiltroModal] = useState('');
+  const [darEntradaEstoque, setDarEntradaEstoque] = useState(false);
+  const [importandoItensOc, setImportandoItensOc] = useState(false);
+
   // Formulário Nova Nota
   const estadoInicialNovaNota = {
     numero_nf: '',
@@ -49,6 +55,7 @@ export default function NotasFiscais() {
     chave_acesso: '',
     fornecedor_id: '',
     solicitacao_compra_id: '',
+    lote_compra_codigo: '',
     orcamento_externo_id: '',
     chamado_id: '',
     setor_id: '',
@@ -71,6 +78,7 @@ export default function NotasFiscais() {
     chave_acesso: '',
     fornecedor_id: '',
     solicitacao_compra_id: '',
+    lote_compra_codigo: '',
     orcamento_externo_id: '',
     chamado_id: '',
     setor_id: '',
@@ -124,6 +132,7 @@ export default function NotasFiscais() {
   // =========================================================================
   const primeiroDiaMes = new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().split('T')[0];
   const hojeStr = new Date().toISOString().split('T')[0];
+  const daquiUmAnoStr = new Date(new Date().getFullYear() + 1, new Date().getMonth(), 28).toISOString().split('T')[0];
 
   const [concDataInicio, setConcDataInicio] = useState(primeiroDiaMes);
   const [concDataFim, setConcDataFim] = useState(hojeStr);
@@ -135,6 +144,7 @@ export default function NotasFiscais() {
   const [lotesCartao, setLotesCartao] = useState([]);
   const [loadingLotes, setLoadingLotes] = useState(false);
   const [filtroLoteCodigo, setFiltroLoteCodigo] = useState('todos');
+  const [liquidandoAlvo, setLiquidandoAlvo] = useState(null);
 
   // =========================================================================
   // ESTADOS ABA 3: CADASTRO DE MEIOS DE PAGAMENTO / CARTÕES
@@ -289,6 +299,30 @@ export default function NotasFiscais() {
     }
   };
 
+  const handleLiquidarCartao = async (tipoAcao, idAlvo, novoStatus) => {
+    setLiquidandoAlvo(`${tipoAcao}-${idAlvo}`);
+    try {
+      const res = await fetch(`${API_URL}/fiscal/lotes-cartao/liquidar`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-usuario-nivel': obterNivelUsuario()
+        },
+        body: JSON.stringify({ tipo_acao: tipoAcao, id_alvo: idAlvo, novo_status: novoStatus })
+      });
+      if (res.ok) {
+        await Promise.all([carregarLotesCartao(), carregarDados()]);
+      } else {
+        const err = await res.json();
+        alert(err.error || 'Erro ao atualizar liquidação.');
+      }
+    } catch {
+      alert('Erro de comunicação ao atualizar liquidação.');
+    } finally {
+      setLiquidandoAlvo(null);
+    }
+  };
+
   useEffect(() => {
     carregarDados();
   }, []);
@@ -311,58 +345,133 @@ export default function NotasFiscais() {
   };
 
   // =========================================================================
-  // HANDLER: SELECIONAR ORDEM DE COMPRA (PREENCHE FORNECEDOR, OS, SETOR, ATIVO E CARTÃO)
+  // IMPORTAÇÃO AUTOMÁTICA DE ITENS A PARTIR DE MÚLTIPLAS OCs OU LOTE
   // =========================================================================
-  const handleSelecionarOrdemCompra = (ocId, modo = 'novo') => {
-    if (!ocId) {
-      if (modo === 'novo') setNovaNota(prev => ({ ...prev, solicitacao_compra_id: '' }));
-      else setNotaEdicao(prev => ({ ...prev, solicitacao_compra_id: '' }));
+  const lotesDisponiveisParaNf = useMemo(() => {
+    const codigos = solicitacoesCompra
+      .map(s => s.lote_compra_codigo)
+      .filter(Boolean);
+    return Array.from(new Set(codigos));
+  }, [solicitacoesCompra]);
+
+  const importarItensDeSolicitacoes = async (idsLista, ocsBaseLista) => {
+    if (!idsLista || idsLista.length === 0) {
+      setItensNovosNota([]);
       return;
     }
 
+    setImportandoItensOc(true);
+    try {
+      const res = await fetch(`${API_URL}/solicitacoes-compra/itens-para-nf?ids=${idsLista.join(',')}`, {
+        headers: { 'x-usuario-nivel': obterNivelUsuario() }
+      });
+      const rows = res.ok ? await res.json() : [];
+
+      if (Array.isArray(rows) && rows.length > 0) {
+        const mapeados = rows.map(r => ({
+          item_id: r.insumo_id || null,
+          nome: r.descricao || r.insumo_nome || 'Item da OC',
+          referencia: r.insumo_referencia || '',
+          local_estoque_id: r.local_estoque_id || null,
+          quantidade: Number(r.quantidade || 1),
+          valor_unitario: Number(r.valor_estimado || 0),
+          solicitacao_compra_id: r.solicitacao_id,
+          chamado_id: r.chamado_id || null,
+          setor_destino: r.setor_destino || '',
+          isNovo: !r.insumo_id
+        }));
+        setItensNovosNota(mapeados);
+      } else {
+        // Fallback caso a OC não tenha linhas em solicitacoes_compra_itens
+        const fallbackItens = ocsBaseLista.map(oc => ({
+          item_id: null,
+          nome: oc.motivo ? `Ref. OC #${oc.id} — ${oc.motivo.slice(0, 90)}` : `Item da OC #${oc.id}`,
+          referencia: '',
+          local_estoque_id: null,
+          quantidade: 1,
+          valor_unitario: Number(oc.valor_real || 0) > 0 ? Number(oc.valor_real) : Number(oc.valor_total_calculado || 0),
+          solicitacao_compra_id: oc.id,
+          chamado_id: oc.chamado_id || null,
+          setor_destino: oc.setor_nome || '',
+          isNovo: true
+        }));
+        setItensNovosNota(fallbackItens);
+      }
+
+      const somaEstimada = ocsBaseLista.reduce((acc, oc) => {
+        const v = Number(oc.valor_real || 0) > 0 ? Number(oc.valor_real) : Number(oc.valor_total_calculado || 0);
+        return acc + v;
+      }, 0);
+
+      const primeiraOc = ocsBaseLista[0];
+      const fornecedoresUnicos = Array.from(new Set(ocsBaseLista.map(o => o.fornecedor_id).filter(Boolean)));
+      const ossUnicas = Array.from(new Set(ocsBaseLista.map(o => o.chamado_id).filter(Boolean)));
+      const setoresUnicos = Array.from(new Set(ocsBaseLista.map(o => o.setor_id).filter(Boolean)));
+      const equipsUnicos = Array.from(new Set(ocsBaseLista.map(o => o.equipamento_id).filter(Boolean)));
+
+      setNovaNota(prev => ({
+        ...prev,
+        solicitacao_compra_id: String(primeiraOc.id),
+        lote_compra_codigo: primeiraOc.lote_compra_codigo || prev.lote_compra_codigo,
+        fornecedor_id: fornecedoresUnicos.length === 1 ? String(fornecedoresUnicos[0]) : prev.fornecedor_id,
+        chamado_id: ossUnicas.length === 1 ? String(ossUnicas[0]) : '',
+        setor_id: setoresUnicos.length === 1 ? String(setoresUnicos[0]) : '',
+        equipamento_id: equipsUnicos.length === 1 ? String(equipsUnicos[0]) : '',
+        forma_pagamento_id: primeiraOc.forma_pagamento_id ? String(primeiraOc.forma_pagamento_id) : prev.forma_pagamento_id,
+        parcelas: primeiraOc.parcelas || prev.parcelas,
+        valor_total: somaEstimada > 0 ? somaEstimada.toFixed(2) : prev.valor_total,
+        descricao:
+          prev.descricao ||
+          `Ref. ${ocsBaseLista.map(o => `OC #${o.id}${o.chamado_id ? ` (OS #${o.chamado_id})` : ''}`).join(', ')}`
+      }));
+    } catch (e) {
+      console.error('Erro ao importar itens das OCs:', e);
+    } finally {
+      setImportandoItensOc(false);
+    }
+  };
+
+  const handleToggleSolicitacaoNaNota = async (ocId) => {
+    const idNum = Number(ocId);
+    const novaLista = solicitacoesSelecionadasIds.includes(idNum)
+      ? solicitacoesSelecionadasIds.filter(i => i !== idNum)
+      : [...solicitacoesSelecionadasIds, idNum];
+
+    setSolicitacoesSelecionadasIds(novaLista);
+    const ocsEscolhidas = solicitacoesCompra.filter(s => novaLista.includes(Number(s.id)));
+    await importarItensDeSolicitacoes(novaLista, ocsEscolhidas);
+  };
+
+  const handleSelecionarLoteNaNota = async (loteCod) => {
+    setLoteFiltroModal(loteCod);
+    if (!loteCod) return;
+
+    const ocsDoLote = solicitacoesCompra.filter(s => s.lote_compra_codigo === loteCod);
+    const idsDoLote = ocsDoLote.map(s => Number(s.id));
+    setSolicitacoesSelecionadasIds(idsDoLote);
+    setNovaNota(prev => ({ ...prev, lote_compra_codigo: loteCod }));
+    await importarItensDeSolicitacoes(idsDoLote, ocsDoLote);
+  };
+
+  // Mantido para compatibilidade no modal de edição
+  const handleSelecionarOrdemCompra = (ocId, modo = 'editar') => {
+    if (!ocId) {
+      setNotaEdicao(prev => ({ ...prev, solicitacao_compra_id: '' }));
+      return;
+    }
     const oc = solicitacoesCompra.find(s => String(s.id) === String(ocId));
     if (!oc) return;
 
-    const atualizacao = {
+    setNotaEdicao(prev => ({
+      ...prev,
       solicitacao_compra_id: String(oc.id),
-      fornecedor_id: oc.fornecedor_id ? String(oc.fornecedor_id) : undefined,
-      chamado_id: oc.chamado_id ? String(oc.chamado_id) : undefined,
-      setor_id: oc.setor_id ? String(oc.setor_id) : undefined,
-      equipamento_id: oc.equipamento_id ? String(oc.equipamento_id) : undefined,
-      forma_pagamento_id: oc.forma_pagamento_id ? String(oc.forma_pagamento_id) : undefined,
-      parcelas: oc.parcelas || 1,
-      valor_total: oc.valor_real && Number(oc.valor_real) > 0
-        ? String(oc.valor_real)
-        : oc.valor_total_calculado && Number(oc.valor_total_calculado) > 0
-        ? String(oc.valor_total_calculado)
-        : undefined
-    };
-
-    if (modo === 'novo') {
-      setNovaNota(prev => ({
-        ...prev,
-        solicitacao_compra_id: atualizacao.solicitacao_compra_id,
-        fornecedor_id: atualizacao.fornecedor_id || prev.fornecedor_id,
-        chamado_id: atualizacao.chamado_id || prev.chamado_id,
-        setor_id: atualizacao.setor_id || prev.setor_id,
-        equipamento_id: atualizacao.equipamento_id || prev.equipamento_id,
-        forma_pagamento_id: atualizacao.forma_pagamento_id || prev.forma_pagamento_id,
-        parcelas: atualizacao.parcelas || prev.parcelas,
-        valor_total: prev.valor_total || atualizacao.valor_total || '',
-        descricao: prev.descricao || `Ref. Ordem de Compra #${oc.id}${oc.motivo ? ` — ${oc.motivo.slice(0, 80)}` : ''}`
-      }));
-    } else {
-      setNotaEdicao(prev => ({
-        ...prev,
-        solicitacao_compra_id: atualizacao.solicitacao_compra_id,
-        fornecedor_id: atualizacao.fornecedor_id || prev.fornecedor_id,
-        chamado_id: atualizacao.chamado_id || prev.chamado_id,
-        setor_id: atualizacao.setor_id || prev.setor_id,
-        equipamento_id: atualizacao.equipamento_id || prev.equipamento_id,
-        forma_pagamento_id: atualizacao.forma_pagamento_id || prev.forma_pagamento_id,
-        parcelas: atualizacao.parcelas || prev.parcelas
-      }));
-    }
+      fornecedor_id: oc.fornecedor_id ? String(oc.fornecedor_id) : prev.fornecedor_id,
+      chamado_id: oc.chamado_id ? String(oc.chamado_id) : prev.chamado_id,
+      setor_id: oc.setor_id ? String(oc.setor_id) : prev.setor_id,
+      equipamento_id: oc.equipamento_id ? String(oc.equipamento_id) : prev.equipamento_id,
+      forma_pagamento_id: oc.forma_pagamento_id ? String(oc.forma_pagamento_id) : prev.forma_pagamento_id,
+      parcelas: oc.parcelas || prev.parcelas
+    }));
   };
 
   // =========================================================================
@@ -417,6 +526,7 @@ export default function NotasFiscais() {
       chave_acesso: nota.chave_acesso || '',
       fornecedor_id: nota.fornecedor_id ? String(nota.fornecedor_id) : '',
       solicitacao_compra_id: nota.solicitacao_compra_id ? String(nota.solicitacao_compra_id) : '',
+      lote_compra_codigo: nota.lote_compra_codigo || '',
       orcamento_externo_id: nota.orcamento_externo_id ? String(nota.orcamento_externo_id) : '',
       chamado_id: nota.os_vinculada_id ? String(nota.os_vinculada_id) : '',
       setor_id: nota.setor_id ? String(nota.setor_id) : '',
@@ -760,6 +870,13 @@ export default function NotasFiscais() {
     if (arquivosNota.xml) formData.append('xml', arquivosNota.xml);
     if (arquivosNota.danfe) formData.append('danfe', arquivosNota.danfe);
 
+    if (solicitacoesSelecionadasIds.length > 0) {
+      formData.append('solicitacoes_compra_ids', JSON.stringify(solicitacoesSelecionadasIds));
+      formData.append('solicitacao_compra_id', String(solicitacoesSelecionadasIds[0]));
+    }
+
+    formData.append('dar_entrada_estoque', String(darEntradaEstoque));
+
     if (itensNovosNota.length > 0) {
       formData.append('itens', JSON.stringify(itensNovosNota));
     }
@@ -774,17 +891,20 @@ export default function NotasFiscais() {
         headers: { 'x-usuario-nivel': obterNivelUsuario() },
         body: formData
       });
+      const dataRes = await res.json();
       if (res.ok) {
-        alert('Nota Fiscal, rateio na OS/Setor, meio de pagamento e estoque salvos com sucesso! 📦🧾');
+        alert(dataRes.message || 'Nota Fiscal salva com sucesso! 📦🧾');
         setModalNotaAberto(false);
         setNovaNota(estadoInicialNovaNota);
+        setSolicitacoesSelecionadasIds([]);
+        setLoteFiltroModal('');
+        setDarEntradaEstoque(false);
         setArquivosNota({ xml: null, danfe: null });
         setItensNovosNota([]);
         setBoletosNovosNota([]);
         carregarDados();
       } else {
-        const err = await res.json();
-        alert(`Erro: ${err.error}`);
+        alert(`Erro: ${dataRes.error}`);
       }
     } catch {
       alert('Falha na comunicação com o servidor.');
@@ -963,7 +1083,9 @@ export default function NotasFiscais() {
       nota.forma_pagamento_nome?.toLowerCase().includes(termo) ||
       nota.setor_nome?.toLowerCase().includes(termo) ||
       String(nota.os_vinculada_id || '').includes(termo) ||
+      String(nota.oss_vinculadas_ids || '').includes(termo) ||
       String(nota.solicitacao_compra_id || '').includes(termo) ||
+      String(nota.solicitacoes_vinculadas_ids || '').includes(termo) ||
       nota.codigo_orcamento?.toLowerCase().includes(termo);
 
     const matchFornecedor = !fornecedorFiltro || String(nota.fornecedor_id) === String(fornecedorFiltro);
@@ -1026,11 +1148,15 @@ export default function NotasFiscais() {
         grupo.comprasMap.set(item.solicitacao_compra_id, {
           solicitacao_compra_id: item.solicitacao_compra_id,
           chamado_id: item.chamado_id,
-          fornecedor_nome: item.fornecedor_nome,
+          fornecedor_nome: item.fornecedor_nome_resolvido || item.fornecedor_nome,
           destino: item.setor_destino_resolvido || item.setor_destino,
           ativo_nome: item.ativo_nome,
           ativo_patrimonio: item.ativo_patrimonio,
           descricao: item.descricao_resumo,
+          parcelas: item.sc_parcelas || item.total_parcelas || 1,
+          status_pagamento_compra: item.status_pagamento_compra || 'Em Aberto',
+          parcelas_pagas_sc: Number(item.parcelas_pagas_sc || 0),
+          parcelas_totais_sc: Number(item.parcelas_totais_sc || item.total_parcelas || 1),
           valor_total_compra: Number(item.sc_valor_total || 0)
         });
       }
@@ -1166,7 +1292,7 @@ export default function NotasFiscais() {
           <div className="flex flex-wrap justify-between items-center gap-3 mb-6">
             <input
               type="text"
-              placeholder="🔍 Buscar NF, OC, Orçamento, OS, fornecedor, cartão ou setor..."
+              placeholder="🔍 Buscar NF, OC, OS, fornecedor, cartão ou setor..."
               className="px-4 py-2.5 border-2 border-slate-100 rounded-xl w-full md:w-96 outline-none focus:border-blue-500 transition-all text-xs font-bold bg-white text-slate-800 shadow-2xs"
               value={buscaInteligente}
               onChange={e => { setBuscaInteligente(e.target.value); setPaginaAtual(1); }}
@@ -1185,6 +1311,9 @@ export default function NotasFiscais() {
               <button
                 onClick={() => {
                   setNovaNota(estadoInicialNovaNota);
+                  setSolicitacoesSelecionadasIds([]);
+                  setLoteFiltroModal('');
+                  setDarEntradaEstoque(false);
                   setArquivosNota({ xml: null, danfe: null });
                   setItensNovosNota([]);
                   setBoletosNovosNota([]);
@@ -1385,146 +1514,159 @@ export default function NotasFiscais() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-xs font-medium">
-                    {notasPaginadas.map(nota => (
-                      <tr key={nota.id} className="hover:bg-slate-50/60 transition-colors">
-                        <td className="p-4 align-top">
-                          <div className="font-bold text-slate-800 text-sm flex items-center gap-1.5">
-                            <span>NF #{nota.numero_nf}</span>
-                            <span className="text-slate-400 font-normal text-xs">({nota.serie || 'Única'})</span>
-                          </div>
+                    {notasPaginadas.map(nota => {
+                      const ocsLista = nota.solicitacoes_vinculadas_ids
+                        ? String(nota.solicitacoes_vinculadas_ids).split(',')
+                        : nota.solicitacao_compra_id
+                        ? [String(nota.solicitacao_compra_id)]
+                        : [];
+                      const ossLista = nota.oss_vinculadas_ids
+                        ? String(nota.oss_vinculadas_ids).split(',')
+                        : nota.os_vinculada_id
+                        ? [String(nota.os_vinculada_id)]
+                        : [];
 
-                          <div className="mt-1 flex flex-wrap gap-1">
-                            {nota.solicitacao_compra_id && (
-                              <span className="px-2 py-0.5 bg-amber-100 text-amber-800 rounded-md text-[9px] font-black uppercase border border-amber-200">
-                                🛒 OC #{nota.solicitacao_compra_id}
-                              </span>
-                            )}
-                            {nota.os_vinculada_id && (
-                              <span className="px-2 py-0.5 bg-blue-100 text-blue-800 rounded-md text-[9px] font-black uppercase border border-blue-200">
-                                🔧 OS #{nota.os_vinculada_id}
-                              </span>
-                            )}
-                            {nota.codigo_orcamento && (
-                              <span className="px-2 py-0.5 bg-purple-100 text-purple-800 rounded-md text-[9px] font-black uppercase border border-purple-200">
-                                📑 {nota.codigo_orcamento}
-                              </span>
-                            )}
-                          </div>
-
-                          {nota.chave_acesso && (
-                            <button
-                              type="button"
-                              onClick={() => copiarTexto(nota.chave_acesso, nota.id)}
-                              className="text-[10px] font-mono text-slate-400 hover:text-blue-600 transition-colors block mt-1"
-                            >
-                              {copiadoId === nota.id ? '✓ Copiado!' : `Chave: ${nota.chave_acesso.slice(0, 10)}...${nota.chave_acesso.slice(-4)}`}
-                            </button>
-                          )}
-                        </td>
-
-                        <td className="p-4 align-top">
-                          <p className="text-xs font-black text-slate-800 uppercase">{nota.fornecedor_nome}</p>
-                          {nota.setor_nome && (
-                            <span className="text-[10px] font-bold text-blue-600 block mt-0.5">📍 Setor: {nota.setor_nome}</span>
-                          )}
-                          {nota.equipamento_nome && (
-                            <span className="text-[10px] font-bold text-slate-600 block">
-                              ⚙️ {nota.equipamento_nome} {nota.equipamento_patrimonio ? `(PAT: ${nota.equipamento_patrimonio})` : ''}
-                            </span>
-                          )}
-                          {nota.descricao && <p className="text-[10px] text-slate-400 truncate max-w-xs mt-0.5">{nota.descricao}</p>}
-                        </td>
-
-                        <td className="p-4 align-top">
-                          <div className="font-black text-slate-900 font-mono text-sm">
-                            R$ {Number(nota.valor_total || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                          </div>
-                          <div className="text-[11px] font-mono text-slate-500 mt-0.5">
-                            Emissão: {nota.data_emissao ? new Date(nota.data_emissao).toLocaleDateString('pt-BR') : '---'}
-                          </div>
-                        </td>
-
-                        <td className="p-4 align-top space-y-1">
-                          {nota.forma_pagamento_nome ? (
-                            <div className="inline-flex items-center gap-1 px-2 py-0.5 bg-indigo-50 text-indigo-800 border border-indigo-200 rounded-md text-[10px] font-black">
-                              <span>💳 {nota.forma_pagamento_nome}</span>
-                              {nota.forma_pagamento_digitos && <span>({nota.forma_pagamento_digitos})</span>}
-                              {Number(nota.parcelas) > 1 && <span>• {nota.parcelas}x</span>}
+                      return (
+                        <tr key={nota.id} className="hover:bg-slate-50/60 transition-colors">
+                          <td className="p-4 align-top">
+                            <div className="font-bold text-slate-800 text-sm flex items-center gap-1.5">
+                              <span>NF #{nota.numero_nf}</span>
+                              <span className="text-slate-400 font-normal text-xs">({nota.serie || 'Única'})</span>
                             </div>
-                          ) : (
-                            <span className="text-[10px] text-slate-400 italic block">Meio pagto não definido</span>
-                          )}
 
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${
-                              nota.status === 'Paga'
-                                ? 'bg-emerald-100 text-emerald-800'
-                                : nota.status === 'Cancelada'
-                                ? 'bg-rose-100 text-rose-800'
-                                : 'bg-amber-100 text-amber-800'
-                            }`}>
-                              {nota.status || 'Pendente'}
-                            </span>
-                            {renderizarBadgeConciliacao(nota)}
-                          </div>
-                        </td>
+                            <div className="mt-1 flex flex-wrap gap-1">
+                              {ocsLista.map(ocId => (
+                                <span key={ocId} className="px-2 py-0.5 bg-amber-100 text-amber-800 rounded-md text-[9px] font-black uppercase border border-amber-200">
+                                  🛒 OC #{ocId}
+                                </span>
+                              ))}
+                              {ossLista.map(osId => (
+                                <span key={osId} className="px-2 py-0.5 bg-blue-100 text-blue-800 rounded-md text-[9px] font-black uppercase border border-blue-200">
+                                  🔧 OS #{osId}
+                                </span>
+                              ))}
+                              {nota.codigo_orcamento && (
+                                <span className="px-2 py-0.5 bg-purple-100 text-purple-800 rounded-md text-[9px] font-black uppercase border border-purple-200">
+                                  📑 {nota.codigo_orcamento}
+                                </span>
+                              )}
+                            </div>
 
-                        <td className="p-4 align-top">
-                          <div className="flex items-center gap-1">
-                            {nota.url_xml && (
-                              <a href={`${API_URL.replace('/api', '')}${nota.url_xml}`} target="_blank" rel="noreferrer" className="text-[10px] font-black bg-blue-50 text-blue-600 px-2 py-1 rounded-lg uppercase">
-                                XML
-                              </a>
+                            {nota.chave_acesso && (
+                              <button
+                                type="button"
+                                onClick={() => copiarTexto(nota.chave_acesso, nota.id)}
+                                className="text-[10px] font-mono text-slate-400 hover:text-blue-600 transition-colors block mt-1"
+                              >
+                                {copiadoId === nota.id ? '✓ Copiado!' : `Chave: ${nota.chave_acesso.slice(0, 10)}...${nota.chave_acesso.slice(-4)}`}
+                              </button>
                             )}
-                            {nota.url_danfe && (
-                              <a href={`${API_URL.replace('/api', '')}${nota.url_danfe}`} target="_blank" rel="noreferrer" className="text-[10px] font-black bg-purple-50 text-purple-600 px-2 py-1 rounded-lg uppercase">
-                                DANFE
-                              </a>
-                            )}
-                            {!nota.url_xml && !nota.url_danfe && <span className="text-[10px] text-slate-300 italic">---</span>}
-                          </div>
-                        </td>
+                          </td>
 
-                        <td className="p-4 align-top text-center">
-                          <div className="flex justify-center items-center gap-1 flex-wrap">
-                            <button
-                              onClick={() => abrirModalEditar(nota)}
-                              className="px-2 py-1.5 bg-blue-50 text-blue-700 rounded-xl hover:bg-blue-600 hover:text-white transition-all text-[10px] font-black uppercase"
-                              title="Editar"
-                            >
-                              ✏️
-                            </button>
-                            <button
-                              onClick={() => abrirModalAnexos(nota)}
-                              className="px-2 py-1.5 bg-amber-50 text-amber-700 rounded-xl hover:bg-amber-600 hover:text-white transition-all text-[10px] font-black uppercase"
-                              title="Anexar DANFE/XML"
-                            >
-                              📎
-                            </button>
-                            <button
-                              onClick={() => verItensNota(nota)}
-                              className="px-2 py-1.5 bg-indigo-50 text-indigo-600 rounded-xl hover:bg-indigo-600 hover:text-white transition-all text-[10px] font-black uppercase"
-                              title="Itens de Estoque"
-                            >
-                              📦
-                            </button>
-                            <button
-                              onClick={() => verBoletos(nota)}
-                              className="px-2.5 py-1.5 bg-emerald-50 text-emerald-700 rounded-xl hover:bg-emerald-600 hover:text-white transition-all text-[10px] font-black uppercase"
-                            >
-                              📁 Boletos ({nota.total_boletos || 0})
-                            </button>
-                            <button
-                              onClick={() => handleExcluirNota(nota.id)}
-                              className="p-1.5 bg-rose-50 text-rose-500 rounded-xl hover:bg-rose-500 hover:text-white transition-all text-xs"
-                              title="Excluir"
-                            >
-                              🗑️
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                          <td className="p-4 align-top">
+                            <p className="text-xs font-black text-slate-800 uppercase">{nota.fornecedor_nome}</p>
+                            {nota.setor_nome && (
+                              <span className="text-[10px] font-bold text-blue-600 block mt-0.5">📍 Setor: {nota.setor_nome}</span>
+                            )}
+                            {nota.equipamento_nome && (
+                              <span className="text-[10px] font-bold text-slate-600 block">
+                                ⚙️ {nota.equipamento_nome} {nota.equipamento_patrimonio ? `(PAT: ${nota.equipamento_patrimonio})` : ''}
+                              </span>
+                            )}
+                            {nota.descricao && <p className="text-[10px] text-slate-400 truncate max-w-xs mt-0.5">{nota.descricao}</p>}
+                          </td>
+
+                          <td className="p-4 align-top">
+                            <div className="font-black text-slate-900 font-mono text-sm">
+                              R$ {Number(nota.valor_total || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </div>
+                            <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                              Emissão: {nota.data_emissao ? new Date(nota.data_emissao).toLocaleDateString('pt-BR') : '---'}
+                            </div>
+                          </td>
+
+                          <td className="p-4 align-top space-y-1">
+                            {nota.forma_pagamento_nome ? (
+                              <div className="inline-flex items-center gap-1 px-2 py-0.5 bg-indigo-50 text-indigo-800 border border-indigo-200 rounded-md text-[10px] font-black">
+                                <span>💳 {nota.forma_pagamento_nome}</span>
+                                {nota.forma_pagamento_digitos && <span>({nota.forma_pagamento_digitos})</span>}
+                                {Number(nota.parcelas) > 1 && <span>• {nota.parcelas}x</span>}
+                              </div>
+                            ) : (
+                              <span className="text-[10px] text-slate-400 italic block">Meio pagto não definido</span>
+                            )}
+
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${
+                                nota.status === 'Paga'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : nota.status === 'Cancelada'
+                                  ? 'bg-rose-100 text-rose-800'
+                                  : 'bg-amber-100 text-amber-800'
+                              }`}>
+                                {nota.status || 'Pendente'}
+                              </span>
+                              {renderizarBadgeConciliacao(nota)}
+                            </div>
+                          </td>
+
+                          <td className="p-4 align-top">
+                            <div className="flex items-center gap-1">
+                              {nota.url_xml && (
+                                <a href={`${API_URL.replace('/api', '')}${nota.url_xml}`} target="_blank" rel="noreferrer" className="text-[10px] font-black bg-blue-50 text-blue-600 px-2 py-1 rounded-lg uppercase">
+                                  XML
+                                </a>
+                              )}
+                              {nota.url_danfe && (
+                                <a href={`${API_URL.replace('/api', '')}${nota.url_danfe}`} target="_blank" rel="noreferrer" className="text-[10px] font-black bg-purple-50 text-purple-600 px-2 py-1 rounded-lg uppercase">
+                                  DANFE
+                                </a>
+                              )}
+                              {!nota.url_xml && !nota.url_danfe && <span className="text-[10px] text-slate-300 italic">---</span>}
+                            </div>
+                          </td>
+
+                          <td className="p-4 align-top text-center">
+                            <div className="flex justify-center items-center gap-1 flex-wrap">
+                              <button
+                                onClick={() => abrirModalEditar(nota)}
+                                className="px-2 py-1.5 bg-blue-50 text-blue-700 rounded-xl hover:bg-blue-600 hover:text-white transition-all text-[10px] font-black uppercase"
+                                title="Editar"
+                              >
+                                ✏️
+                              </button>
+                              <button
+                                onClick={() => abrirModalAnexos(nota)}
+                                className="px-2 py-1.5 bg-amber-50 text-amber-700 rounded-xl hover:bg-amber-600 hover:text-white transition-all text-[10px] font-black uppercase"
+                                title="Anexar DANFE/XML"
+                              >
+                                📎
+                              </button>
+                              <button
+                                onClick={() => verItensNota(nota)}
+                                className="px-2 py-1.5 bg-indigo-50 text-indigo-600 rounded-xl hover:bg-indigo-600 hover:text-white transition-all text-[10px] font-black uppercase"
+                                title="Itens da Nota"
+                              >
+                                📦
+                              </button>
+                              <button
+                                onClick={() => verBoletos(nota)}
+                                className="px-2.5 py-1.5 bg-emerald-50 text-emerald-700 rounded-xl hover:bg-emerald-600 hover:text-white transition-all text-[10px] font-black uppercase"
+                              >
+                                📁 Boletos ({nota.total_boletos || 0})
+                              </button>
+                              <button
+                                onClick={() => handleExcluirNota(nota.id)}
+                                className="p-1.5 bg-rose-50 text-rose-500 rounded-xl hover:bg-rose-500 hover:text-white transition-all text-xs"
+                                title="Excluir"
+                              >
+                                🗑️
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1580,7 +1722,12 @@ export default function NotasFiscais() {
               </button>
               <button
                 type="button"
-                onClick={() => setModoExtrato('lotes_cartao')}
+                onClick={() => {
+                  setModoExtrato('lotes_cartao');
+                  if (concDataFim <= hojeStr) {
+                    setConcDataFim(daquiUmAnoStr);
+                  }
+                }}
                 className={`px-4 py-2.5 rounded-2xl text-xs font-black uppercase transition-all ${
                   modoExtrato === 'lotes_cartao'
                     ? 'bg-indigo-700 text-white shadow-md'
@@ -1593,7 +1740,7 @@ export default function NotasFiscais() {
 
             {modoExtrato === 'lotes_cartao' && (
               <span className="text-[11px] font-bold text-indigo-700 bg-indigo-50 px-3 py-1.5 rounded-xl border border-indigo-100">
-                💡 Filtre o período pelo <strong>vencimento da fatura</strong> para conferir todas as parcelas do mês.
+                💡 Período ampliado para 12 meses para exibir todas as parcelas futuras de compras parceladas.
               </span>
             )}
           </div>
@@ -1786,7 +1933,7 @@ export default function NotasFiscais() {
               <div className="bg-white p-6 rounded-3xl border border-slate-100 shadow-sm flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
                 <div>
                   <span className="text-[10px] font-black text-indigo-700 uppercase tracking-widest block">
-                    Relatório Analítico de Faturas & Destinação de Compras
+                    Relatório Analítico de Faturas, Parcelamento & Liquidação
                   </span>
                   <h2 className="text-lg font-black text-slate-900 uppercase mt-0.5">
                     {concFormaId === 'todos'
@@ -1820,7 +1967,7 @@ export default function NotasFiscais() {
                   {/* BLOCO 1: DETALHAMENTO DOS LOTES FECHADOS */}
                   <div className="space-y-4">
                     <h3 className="text-xs font-black text-slate-600 uppercase tracking-wider px-1">
-                      1. Detalhamento dos Lotes Fechados (Compras & Setor de Destino)
+                      1. Detalhamento dos Lotes Fechados (Compras, Parcelamento, Destino & Liquidação)
                     </h3>
 
                     {lotesAgrupados.map(lote => {
@@ -1836,15 +1983,25 @@ export default function NotasFiscais() {
                                 💳 {lote.cartao_nome} {lote.ultimos_digitos ? `(Final ${lote.ultimos_digitos})` : ''}
                               </span>
                               <span className="text-[11px] text-slate-300 font-bold">
-                                • Compra em {lote.data_compra ? new Date(lote.data_compra).toLocaleDateString('pt-BR', { timeZone: 'UTC' }) : '---'} ({lote.total_parcelas}x)
+                                • Compra em {lote.data_compra ? new Date(lote.data_compra).toLocaleDateString('pt-BR', { timeZone: 'UTC' }) : '---'}
                               </span>
                             </div>
 
-                            <div className="text-right">
-                              <span className="text-[10px] text-slate-400 uppercase font-bold mr-2">Total da Compra:</span>
-                              <span className="font-mono font-black text-sm text-emerald-400">
-                                R$ {totalOriginalLote.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                              </span>
+                            <div className="flex items-center gap-3 flex-wrap">
+                              <button
+                                type="button"
+                                disabled={liquidandoAlvo === `lote-${lote.lote_codigo}`}
+                                onClick={() => handleLiquidarCartao('lote', lote.lote_codigo, 'Paga')}
+                                className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[10px] font-black uppercase hide-print cursor-pointer"
+                              >
+                                {liquidandoAlvo === `lote-${lote.lote_codigo}` ? '...' : '✅ Liquidar Lote Inteiro'}
+                              </button>
+                              <div className="text-right">
+                                <span className="text-[10px] text-slate-400 uppercase font-bold mr-2">Total do Lote:</span>
+                                <span className="font-mono font-black text-sm text-emerald-400">
+                                  R$ {totalOriginalLote.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                </span>
+                              </div>
                             </div>
                           </div>
 
@@ -1852,38 +2009,80 @@ export default function NotasFiscais() {
                             <thead className="bg-slate-50 text-[10px] font-black text-slate-400 uppercase border-b">
                               <tr>
                                 <th className="p-3.5">OC / OS</th>
-                                <th className="p-3.5">Itens / Descrição da Compra</th>
+                                <th className="p-3.5">Itens / Descrição</th>
                                 <th className="p-3.5">Fornecedor</th>
                                 <th className="p-3.5">Destino (Setor / Local do Ativo)</th>
-                                <th className="p-3.5 text-right">Valor da OC</th>
+                                <th className="p-3.5 text-center">Condição & Liquidação</th>
+                                <th className="p-3.5 text-right">Valor OC</th>
+                                <th className="p-3.5 text-center hide-print">Baixa</th>
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100">
-                              {lote.compras.map(c => (
-                                <tr key={c.solicitacao_compra_id} className="hover:bg-slate-50/60">
-                                  <td className="p-3.5 font-mono font-black text-blue-600">
-                                    #{c.solicitacao_compra_id}
-                                    {c.chamado_id && (
-                                      <span className="block text-[9px] text-indigo-700 font-bold">OS #{c.chamado_id}</span>
-                                    )}
-                                  </td>
-                                  <td className="p-3.5 font-bold text-slate-800">{c.descricao}</td>
-                                  <td className="p-3.5 text-slate-600 font-bold uppercase">{c.fornecedor_nome}</td>
-                                  <td className="p-3.5">
-                                    <span className="text-[11px] font-black text-blue-700 block">
-                                      📍 {c.destino}
-                                    </span>
-                                    {c.ativo_nome && (
-                                      <span className="text-[10px] font-bold text-slate-500 block mt-0.5">
-                                        ⚙️ Ativo: {c.ativo_nome} {c.ativo_patrimonio ? `(PAT: ${c.ativo_patrimonio})` : ''}
+                              {lote.compras.map(c => {
+                                const liquidada = c.status_pagamento_compra === 'Liquidado';
+                                const parcelada = Number(c.parcelas || 1) > 1;
+                                return (
+                                  <tr key={c.solicitacao_compra_id} className="hover:bg-slate-50/60">
+                                    <td className="p-3.5 font-mono font-black text-blue-600">
+                                      #{c.solicitacao_compra_id}
+                                      {c.chamado_id && (
+                                        <span className="block text-[9px] text-indigo-700 font-bold">OS #{c.chamado_id}</span>
+                                      )}
+                                    </td>
+                                    <td className="p-3.5 font-bold text-slate-800">{c.descricao}</td>
+                                    <td className="p-3.5 text-slate-600 font-bold uppercase">{c.fornecedor_nome}</td>
+                                    <td className="p-3.5">
+                                      <span className="text-[11px] font-black text-blue-700 block">
+                                        📍 {c.destino}
                                       </span>
-                                    )}
-                                  </td>
-                                  <td className="p-3.5 text-right font-mono font-black text-slate-900">
-                                    R$ {Number(c.valor_total_compra || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                                  </td>
-                                </tr>
-                              ))}
+                                      {c.ativo_nome && (
+                                        <span className="text-[10px] font-bold text-slate-500 block mt-0.5">
+                                          ⚙️ Ativo: {c.ativo_nome} {c.ativo_patrimonio ? `(PAT: ${c.ativo_patrimonio})` : ''}
+                                        </span>
+                                      )}
+                                    </td>
+                                    <td className="p-3.5 text-center">
+                                      <div className="flex flex-col items-center gap-1">
+                                        <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${
+                                          parcelada ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-700'
+                                        }`}>
+                                          {parcelada ? `🔄 Parcelado ${c.parcelas}x` : '1x À Vista'}
+                                        </span>
+                                        <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${
+                                          liquidada ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-50 text-rose-700 border border-rose-200'
+                                        }`}>
+                                          {liquidada
+                                            ? '✅ Liquidado'
+                                            : `⏳ Em Aberto (${c.parcelas_pagas_sc}/${c.parcelas_totais_sc} pagas)`}
+                                        </span>
+                                      </div>
+                                    </td>
+                                    <td className="p-3.5 text-right font-mono font-black text-slate-900">
+                                      R$ {Number(c.valor_total_compra || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                    </td>
+                                    <td className="p-3.5 text-center hide-print">
+                                      <button
+                                        type="button"
+                                        disabled={liquidandoAlvo === `solicitacao-${c.solicitacao_compra_id}`}
+                                        onClick={() =>
+                                          handleLiquidarCartao(
+                                            'solicitacao',
+                                            c.solicitacao_compra_id,
+                                            liquidada ? 'Aberta' : 'Paga'
+                                          )
+                                        }
+                                        className={`px-2.5 py-1 rounded-lg text-[9px] font-black uppercase cursor-pointer ${
+                                          liquidada
+                                            ? 'bg-slate-100 hover:bg-amber-100 text-slate-600'
+                                            : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                                        }`}
+                                      >
+                                        {liquidada ? '↩ Estornar' : '✅ Liquidar'}
+                                      </button>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
                             </tbody>
                           </table>
                         </div>
@@ -1908,35 +2107,61 @@ export default function NotasFiscais() {
                             <th className="p-3.5">Lote / OC</th>
                             <th className="p-3.5">Destino (Setor / Local do Ativo)</th>
                             <th className="p-3.5 text-center">Parcela</th>
+                            <th className="p-3.5 text-center">Status</th>
                             <th className="p-3.5 text-right">Valor Parcela</th>
+                            <th className="p-3.5 text-center hide-print">Quitar</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
-                          {parcelasFiltradasLote.map(p => (
-                            <tr key={p.id} className="hover:bg-slate-50/60">
-                              <td className="p-3.5 font-mono font-black text-slate-800">
-                                {p.data_vencimento ? new Date(p.data_vencimento).toLocaleDateString('pt-BR', { timeZone: 'UTC' }) : '---'}
-                              </td>
-                              <td className="p-3.5">
-                                <span className="px-2 py-0.5 bg-indigo-50 text-indigo-800 rounded font-black text-[10px]">
-                                  {p.cartao_nome} {p.ultimos_digitos ? `(${p.ultimos_digitos})` : ''}
-                                </span>
-                              </td>
-                              <td className="p-3.5">
-                                <span className="font-mono font-bold text-slate-700 block">{p.lote_compra_codigo}</span>
-                                <span className="text-[10px] text-slate-500">{p.descricao_resumo}</span>
-                              </td>
-                              <td className="p-3.5 font-bold text-blue-700 text-[11px]">
-                                📍 {p.setor_destino_resolvido || p.setor_destino}
-                              </td>
-                              <td className="p-3.5 text-center font-black text-slate-700">
-                                {p.numero_parcela}/{p.total_parcelas}
-                              </td>
-                              <td className="p-3.5 text-right font-mono font-black text-slate-900">
-                                R$ {Number(p.valor_parcela || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                              </td>
-                            </tr>
-                          ))}
+                          {parcelasFiltradasLote.map(p => {
+                            const paga = p.status_fatura === 'Paga';
+                            return (
+                              <tr key={p.id} className="hover:bg-slate-50/60">
+                                <td className="p-3.5 font-mono font-black text-slate-800">
+                                  {p.data_vencimento ? new Date(p.data_vencimento).toLocaleDateString('pt-BR', { timeZone: 'UTC' }) : '---'}
+                                </td>
+                                <td className="p-3.5">
+                                  <span className="px-2 py-0.5 bg-indigo-50 text-indigo-800 rounded font-black text-[10px]">
+                                    {p.cartao_nome} {p.ultimos_digitos ? `(${p.ultimos_digitos})` : ''}
+                                  </span>
+                                </td>
+                                <td className="p-3.5">
+                                  <span className="font-mono font-bold text-slate-700 block">{p.lote_compra_codigo}</span>
+                                  <span className="text-[10px] text-slate-500">{p.descricao_resumo}</span>
+                                </td>
+                                <td className="p-3.5 font-bold text-blue-700 text-[11px]">
+                                  📍 {p.setor_destino_resolvido || p.setor_destino}
+                                </td>
+                                <td className="p-3.5 text-center font-black text-slate-700">
+                                  {p.numero_parcela}/{p.total_parcelas}
+                                </td>
+                                <td className="p-3.5 text-center">
+                                  <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${
+                                    paga ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
+                                  }`}>
+                                    {paga ? '✅ Paga' : '⏳ Aberta'}
+                                  </span>
+                                </td>
+                                <td className="p-3.5 text-right font-mono font-black text-slate-900">
+                                  R$ {Number(p.valor_parcela || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                </td>
+                                <td className="p-3.5 text-center hide-print">
+                                  <button
+                                    type="button"
+                                    disabled={liquidandoAlvo === `parcela-${p.id}`}
+                                    onClick={() => handleLiquidarCartao('parcela', p.id, paga ? 'Aberta' : 'Paga')}
+                                    className={`px-2.5 py-1 rounded-lg text-[9px] font-black uppercase cursor-pointer ${
+                                      paga
+                                        ? 'bg-slate-100 hover:bg-amber-100 text-slate-600'
+                                        : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                                    }`}
+                                  >
+                                    {paga ? '↩ Reabrir' : '✅ Pagar'}
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -2134,13 +2359,13 @@ export default function NotasFiscais() {
       )}
 
       {/* ===================================================================== */}
-      {/* MODAL 1: LANÇAR NOVA NOTA FISCAL (AMARRAÇÃO COMPLETA OC / ORC -> NF)  */}
+      {/* MODAL 1: LANÇAR NOVA NOTA FISCAL (MÚLTIPLAS OCs / LOTE + ITENS)      */}
       {/* ===================================================================== */}
       {modalNotaAberto && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center z-50 p-4">
           <div className="bg-white w-full max-w-4xl rounded-3xl shadow-2xl overflow-hidden max-h-[92vh] flex flex-col">
             <div className="p-5 text-white font-black uppercase text-xs tracking-widest flex justify-between items-center bg-blue-600 shrink-0">
-              <span>🆕 Novo Lançamento Fiscal, Rastreabilidade & Estoque</span>
+              <span>🆕 Novo Lançamento Fiscal, Múltiplas OCs & Itens</span>
               <button onClick={() => setModalNotaAberto(false)} className="text-sm font-bold">✕</button>
             </div>
 
@@ -2161,36 +2386,83 @@ export default function NotasFiscais() {
                 </label>
               </div>
 
-              {/* BLOCO DE RASTREABILIDADE PONTA A PONTA */}
+              {/* BLOCO DE RASTREABILIDADE MÚLTIPLA (VÁRIAS OCs / LOTE / ORÇAMENTO / OS) */}
               <div className="bg-amber-50/60 p-4 rounded-2xl border border-amber-200 space-y-3">
-                <span className="text-[10px] font-black text-amber-900 uppercase tracking-widest block">
-                  🔗 Rastreabilidade Ponta a Ponta (Ordem de Compra / Orçamento → OS → Setor → Ativo)
-                </span>
+                <div className="flex flex-wrap justify-between items-center gap-2">
+                  <span className="text-[10px] font-black text-amber-900 uppercase tracking-widest">
+                    🔗 Vincular Solicitações de Compra (1 ou mais OCs) & Importar Itens Automaticamente
+                  </span>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="text-[9px] font-black text-amber-900 uppercase block mb-1">
-                      1. Ordem de Compra Autorizada (Peças / Insumos)
-                    </label>
-                    <select
-                      className="w-full p-2.5 border-2 border-amber-200 rounded-xl bg-white font-bold text-xs text-slate-800"
-                      value={novaNota.solicitacao_compra_id}
-                      onChange={e => handleSelecionarOrdemCompra(e.target.value, 'novo')}
-                    >
-                      <option value="">Compra direta / Sem OC prévia</option>
-                      {solicitacoesCompra
-                        .filter(s => s.status !== 'Negado')
-                        .map(s => (
-                          <option key={s.id} value={s.id}>
-                            OC #{s.id} ({s.status}) — {s.fornecedor_nome || 'S/ Forn'} | {s.forma_pagamento_nome || 'S/ Pagto'}
-                          </option>
+                  {lotesDisponiveisParaNf.length > 0 && (
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[9px] font-black text-purple-900 uppercase">Puxar Lote:</span>
+                      <select
+                        value={loteFiltroModal}
+                        onChange={e => handleSelecionarLoteNaNota(e.target.value)}
+                        className="p-1.5 border border-purple-300 rounded-lg bg-purple-50 text-purple-900 font-mono font-black text-[10px]"
+                      >
+                        <option value="">Selecionar Lote...</option>
+                        {lotesDisponiveisParaNf.map(cod => (
+                          <option key={cod} value={cod}>{cod}</option>
                         ))}
-                    </select>
-                  </div>
+                      </select>
+                    </div>
+                  )}
+                </div>
 
+                {/* CHECKBOXES DE SOLICITAÇÕES DE COMPRA */}
+                <div className="bg-white border border-amber-200 rounded-xl p-2.5 max-h-40 overflow-y-auto space-y-1.5">
+                  {solicitacoesCompra.filter(s => s.status !== 'Negado').length === 0 ? (
+                    <p className="text-[11px] text-slate-400 italic text-center py-2">Nenhuma solicitação disponível.</p>
+                  ) : (
+                    solicitacoesCompra
+                      .filter(s => s.status !== 'Negado')
+                      .map(s => {
+                        const checked = solicitacoesSelecionadasIds.includes(Number(s.id));
+                        const vOc = Number(s.valor_real || 0) > 0 ? Number(s.valor_real) : Number(s.valor_total_calculado || 0);
+                        return (
+                          <label
+                            key={s.id}
+                            className={`flex items-center justify-between gap-2 p-2 rounded-lg border text-xs cursor-pointer transition-colors ${
+                              checked ? 'bg-amber-100/70 border-amber-400' : 'bg-slate-50/50 border-slate-100 hover:bg-slate-100'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => handleToggleSolicitacaoNaNota(s.id)}
+                                className="w-4 h-4 rounded accent-amber-600 cursor-pointer shrink-0"
+                              />
+                              <span className="font-mono font-black text-blue-700 shrink-0">OC #{s.id}</span>
+                              {s.chamado_id && (
+                                <span className="px-1.5 py-0.5 bg-blue-100 text-blue-800 rounded text-[9px] font-black shrink-0">
+                                  OS #{s.chamado_id}
+                                </span>
+                              )}
+                              <span className="font-bold text-slate-800 truncate">
+                                {s.setor_nome || 'Geral'} — {s.motivo || 'Sem descrição'}
+                              </span>
+                            </div>
+                            <span className="font-mono font-black text-slate-900 shrink-0">
+                              R$ {vOc.toFixed(2)}
+                            </span>
+                          </label>
+                        );
+                      })
+                  )}
+                </div>
+
+                {importandoItensOc && (
+                  <p className="text-[10px] font-black text-indigo-700 animate-pulse">
+                    ⏳ Importando itens das solicitações selecionadas...
+                  </p>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                   <div>
                     <label className="text-[9px] font-black text-purple-900 uppercase block mb-1">
-                      2. Orçamento Externo de Serviço (NFS-e / Obra)
+                      Orçamento Externo de Serviço (Opcional)
                     </label>
                     <select
                       className="w-full p-2.5 border-2 border-purple-200 rounded-xl bg-white font-bold text-xs text-slate-800"
@@ -2210,7 +2482,7 @@ export default function NotasFiscais() {
 
                   <div>
                     <label className="text-[9px] font-black text-blue-900 uppercase block mb-1">
-                      3. Ordem de Serviço / Chamado (Apropria custo na OS)
+                      OS Principal (Apropria custo / histórico)
                     </label>
                     <select
                       className="w-full p-2.5 border-2 border-blue-200 rounded-xl bg-white font-bold text-xs text-slate-800"
@@ -2226,7 +2498,7 @@ export default function NotasFiscais() {
                         }));
                       }}
                     >
-                      <option value="">Nenhuma OS vinculada</option>
+                      <option value="">Múltiplas OSs / Sem OS única</option>
                       {chamadosAbertos.map(c => (
                         <option key={c.id} value={c.id}>
                           OS #{c.id} — {c.setor_nome || 'Geral'} | {c.titulo?.slice(0, 35)}
@@ -2237,23 +2509,23 @@ export default function NotasFiscais() {
 
                   <div>
                     <label className="text-[9px] font-black text-slate-600 uppercase block mb-1">
-                      4. Setor / Centro de Custo
+                      Setor / Centro de Custo
                     </label>
                     <select
                       className="w-full p-2.5 border border-slate-200 rounded-xl bg-white font-bold text-xs text-slate-800"
                       value={novaNota.setor_id}
                       onChange={e => setNovaNota({ ...novaNota, setor_id: e.target.value })}
                     >
-                      <option value="">Geral / Almoxarifado</option>
+                      <option value="">Geral / Rateado pelas OCs</option>
                       {setores.map(s => (
                         <option key={s.id} value={s.id}>{s.nome}</option>
                       ))}
                     </select>
                   </div>
 
-                  <div className="sm:col-span-2">
+                  <div>
                     <label className="text-[9px] font-black text-slate-600 uppercase block mb-1">
-                      5. Equipamento / Ativo Patrimonial
+                      Equipamento / Ativo Patrimonial
                     </label>
                     <select
                       className="w-full p-2.5 border border-slate-200 rounded-xl bg-white font-bold text-xs text-slate-800"
@@ -2411,7 +2683,7 @@ export default function NotasFiscais() {
                     <span className="font-mono font-black text-slate-800">R$ {valorTotalNFInformado.toFixed(2)}</span>
                   </div>
                   <div>
-                    <span className="text-[9px] font-black text-slate-400 uppercase block">Itens Almoxarifado</span>
+                    <span className="text-[9px] font-black text-slate-400 uppercase block">Itens Vinculados</span>
                     <span className="font-mono font-black text-indigo-600">R$ {totalItensModal.toFixed(2)}</span>
                   </div>
                   <div>
@@ -2421,22 +2693,35 @@ export default function NotasFiscais() {
                 </div>
               )}
 
-              {/* BLOCO DE ITENS DE ESTOQUE (OPCIONAL PARA COMPRAS DE ALMOXARIFADO) */}
+              {/* BLOCO DE ITENS DA NOTA (IMPORTADOS DAS OCs OU ADICIONADOS MANUALMENTE) */}
               <div className="border-t border-slate-100 pt-4 space-y-3">
-                <div className="flex justify-between items-center">
+                <div className="flex flex-wrap justify-between items-center gap-2">
                   <h4 className="text-xs font-black text-slate-700 uppercase">
-                    📦 Itens a Dar Entrada no Almoxarifado ({itensNovosNota.length})
+                    📦 Itens da Nota Fiscal ({itensNovosNota.length})
                   </h4>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsNovoCadastroItem(!isNovoCadastroItem);
-                      setItemTemp({ item_id: '', nome: '', referencia: '', local_estoque_id: '', quantidade: '', valor_unitario: '' });
-                    }}
-                    className="text-[10px] font-black text-blue-600 uppercase bg-blue-50 px-3 py-1 rounded-lg"
-                  >
-                    {isNovoCadastroItem ? '← Selecionar Existente' : '➕ Novo Insumo'}
-                  </button>
+
+                  <div className="flex items-center gap-3 flex-wrap">
+                    <label className="flex items-center gap-1.5 text-[10px] font-black text-emerald-800 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={darEntradaEstoque}
+                        onChange={e => setDarEntradaEstoque(e.target.checked)}
+                        className="rounded accent-emerald-600 cursor-pointer"
+                      />
+                      <span>Creditar saldo físico no Estoque ao salvar</span>
+                    </label>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsNovoCadastroItem(!isNovoCadastroItem);
+                        setItemTemp({ item_id: '', nome: '', referencia: '', local_estoque_id: '', quantidade: '', valor_unitario: '' });
+                      }}
+                      className="text-[10px] font-black text-blue-600 uppercase bg-blue-50 px-3 py-1 rounded-lg cursor-pointer"
+                    >
+                      {isNovoCadastroItem ? '← Selecionar Existente' : '➕ Novo Insumo'}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="bg-slate-50 p-3 rounded-2xl border border-slate-100">
@@ -2480,7 +2765,7 @@ export default function NotasFiscais() {
                       <button
                         type="button"
                         onClick={handleAdicionarItemTemp}
-                        className="py-2 bg-indigo-600 text-white font-black text-xs uppercase rounded-xl"
+                        className="py-2 bg-indigo-600 text-white font-black text-xs uppercase rounded-xl cursor-pointer"
                       >
                         + Incluir
                       </button>
@@ -2513,7 +2798,7 @@ export default function NotasFiscais() {
                       <button
                         type="button"
                         onClick={handleAdicionarItemTemp}
-                        className="py-2 bg-emerald-600 text-white font-black text-xs uppercase rounded-xl"
+                        className="py-2 bg-emerald-600 text-white font-black text-xs uppercase rounded-xl cursor-pointer"
                       >
                         + Adicionar
                       </button>
@@ -2526,7 +2811,7 @@ export default function NotasFiscais() {
                     <table className="w-full text-left text-xs">
                       <thead className="bg-slate-100 text-[9px] font-black uppercase text-slate-500">
                         <tr>
-                          <th className="p-2.5">Insumo</th>
+                          <th className="p-2.5">Item / Origem (OC / OS)</th>
                           <th className="p-2.5 text-center">Qtd</th>
                           <th className="p-2.5 text-right">Unit.</th>
                           <th className="p-2.5 text-center">Remover</th>
@@ -2535,11 +2820,20 @@ export default function NotasFiscais() {
                       <tbody className="divide-y">
                         {itensNovosNota.map((item, idx) => (
                           <tr key={idx}>
-                            <td className="p-2.5 font-bold">{item.nome}</td>
-                            <td className="p-2.5 text-center font-bold text-indigo-600">+{item.quantidade}</td>
+                            <td className="p-2.5">
+                              <span className="font-bold text-slate-800 block">{item.nome}</span>
+                              {(item.solicitacao_compra_id || item.chamado_id) && (
+                                <span className="text-[9px] font-black text-amber-800">
+                                  {item.solicitacao_compra_id ? `OC #${item.solicitacao_compra_id}` : ''}
+                                  {item.chamado_id ? ` • OS #${item.chamado_id}` : ''}
+                                  {item.setor_destino ? ` • ${item.setor_destino}` : ''}
+                                </span>
+                              )}
+                            </td>
+                            <td className="p-2.5 text-center font-bold text-indigo-600">{item.quantidade}</td>
                             <td className="p-2.5 text-right font-mono">R$ {Number(item.valor_unitario).toFixed(2)}</td>
                             <td className="p-2.5 text-center">
-                              <button type="button" onClick={() => handleRemoverItemTemp(idx)} className="text-rose-500 font-black">✕</button>
+                              <button type="button" onClick={() => handleRemoverItemTemp(idx)} className="text-rose-500 font-black cursor-pointer">✕</button>
                             </td>
                           </tr>
                         ))}
@@ -2569,7 +2863,7 @@ export default function NotasFiscais() {
                             <td className="p-2.5 font-mono">{b.data_vencimento}</td>
                             <td className="p-2.5 text-right font-mono font-bold">R$ {Number(b.valor_boleto).toFixed(2)}</td>
                             <td className="p-2.5 text-center">
-                              <button type="button" onClick={() => handleRemoverBoletoTemp(bIdx)} className="text-rose-500 font-black">✕</button>
+                              <button type="button" onClick={() => handleRemoverBoletoTemp(bIdx)} className="text-rose-500 font-black cursor-pointer">✕</button>
                             </td>
                           </tr>
                         ))}
@@ -2580,8 +2874,8 @@ export default function NotasFiscais() {
               )}
 
               <div className="flex justify-end gap-3 border-t pt-4">
-                <button type="button" onClick={() => setModalNotaAberto(false)} className="px-6 py-3 text-slate-400 font-black text-xs uppercase">Cancelar</button>
-                <button type="submit" className="px-8 py-3 rounded-2xl text-white font-black text-xs uppercase bg-blue-600 shadow-xl">
+                <button type="button" onClick={() => setModalNotaAberto(false)} className="px-6 py-3 text-slate-400 font-black text-xs uppercase cursor-pointer">Cancelar</button>
+                <button type="submit" className="px-8 py-3 rounded-2xl text-white font-black text-xs uppercase bg-blue-600 shadow-xl cursor-pointer">
                   Salvar Nota Fiscal & Vínculos
                 </button>
               </div>
@@ -2864,7 +3158,7 @@ export default function NotasFiscais() {
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center z-50 p-4">
           <div className="bg-white w-full max-w-3xl rounded-3xl shadow-2xl overflow-hidden">
             <div className="p-5 text-white font-black uppercase text-xs tracking-widest flex justify-between items-center bg-indigo-600">
-              <span>📦 Itens no Estoque: NF #{notaSelecionada?.numero_nf}</span>
+              <span>📦 Itens da Nota: NF #{notaSelecionada?.numero_nf}</span>
               <button onClick={() => setModalItensAberto(false)} className="text-sm font-bold">✕</button>
             </div>
 
@@ -2915,7 +3209,7 @@ export default function NotasFiscais() {
               <table className="w-full text-left text-xs border rounded-2xl overflow-hidden">
                 <thead className="bg-slate-50 text-[10px] font-black uppercase text-slate-400">
                   <tr>
-                    <th className="p-3">Insumo</th>
+                    <th className="p-3">Item / Origem</th>
                     <th className="p-3 text-center">Qtd</th>
                     <th className="p-3 text-right">Unit.</th>
                     <th className="p-3 text-right">Total</th>
@@ -2925,8 +3219,16 @@ export default function NotasFiscais() {
                   {Array.isArray(itensNota) && itensNota.length > 0 ? (
                     itensNota.map((item, idx) => (
                       <tr key={item.id || idx}>
-                        <td className="p-3 font-bold">{item.item_nome || item.nome || 'Insumo'}</td>
-                        <td className="p-3 text-center font-bold text-indigo-600">+{item.quantidade}</td>
+                        <td className="p-3">
+                          <span className="font-bold text-slate-800 block">{item.descricao_item || item.item_nome || item.nome || 'Item'}</span>
+                          {(item.solicitacao_compra_id || item.chamado_id) && (
+                            <span className="text-[9px] font-black text-amber-800">
+                              {item.solicitacao_compra_id ? `OC #${item.solicitacao_compra_id}` : ''}
+                              {item.chamado_id ? ` • OS #${item.chamado_id}` : ''}
+                            </span>
+                          )}
+                        </td>
+                        <td className="p-3 text-center font-bold text-indigo-600">{item.quantidade}</td>
                         <td className="p-3 text-right font-mono">R$ {Number(item.valor_unitario || 0).toFixed(2)}</td>
                         <td className="p-3 text-right font-mono font-bold">
                           R$ {Number(item.valor_total_item ?? (Number(item.quantidade || 0) * Number(item.valor_unitario || 0))).toFixed(2)}
@@ -2936,7 +3238,7 @@ export default function NotasFiscais() {
                   ) : (
                     <tr>
                       <td colSpan="4" className="p-6 text-center text-slate-400 font-bold italic">
-                        Nenhum item de estoque vinculado a esta nota fiscal até o momento.
+                        Nenhum item vinculado a esta nota fiscal até o momento.
                       </td>
                     </tr>
                   )}

@@ -26,13 +26,14 @@ const SolicitacaoCompras = () => {
   const [selecionadosLote, setSelecionadosLote] = useState([]);
   const [modalLoteAberto, setModalLoteAberto] = useState(false);
   const [salvandoLote, setSalvandoLote] = useState(false);
+  const [liquidandoId, setLiquidandoId] = useState(null);
   const [dadosLote, setDadosLote] = useState({
     forma_pagamento_id: '',
+    fornecedor_id: '',
     data_compra: new Date().toISOString().split('T')[0],
-    parcelas: 1,
-    fornecedor_lote: '',
     observacao_lote: '',
-    valores_reais: {} // { [solicitacao_id]: '123.45' }
+    valores_reais: {},   // { [solicitacao_id]: '123.45' }
+    parcelas_por_oc: {}  // { [solicitacao_id]: 1 }
   });
 
   // Modal de Nova / Editar Solicitação
@@ -147,7 +148,7 @@ const SolicitacaoCompras = () => {
   useEffect(() => { carregarDados(); }, []);
 
   // =========================================================================
-  // HANDLERS DE SELEÇÃO E FECHAMENTO EM LOTE NO CARTÃO
+  // HANDLERS DE SELEÇÃO, PARCELAMENTO POR ITEM E LIQUIDAÇÃO DO LOTE
   // =========================================================================
   const toggleSelecionarLote = (id) => {
     setSelecionadosLote(prev =>
@@ -160,23 +161,25 @@ const SolicitacaoCompras = () => {
     if (escolhidas.length === 0) return;
 
     const valoresIniciais = {};
+    const parcelasIniciais = {};
     escolhidas.forEach(s => {
       const base = Number(s.valor_real || 0) > 0
         ? Number(s.valor_real)
         : Number(s.valor_total_calculado || 0);
       valoresIniciais[s.id] = base > 0 ? base.toFixed(2) : '';
+      parcelasIniciais[s.id] = Number(s.parcelas || 1);
     });
 
-    const primeiroForn = escolhidas.find(s => s.fornecedor_nome)?.fornecedor_nome || '';
+    const primeiroFornId = escolhidas.find(s => s.fornecedor_id)?.fornecedor_id || '';
     const cartaoPadrao = formasPagamento.find(f => f.tipo === 'Cartão de Crédito') || formasPagamento[0];
 
     setDadosLote({
       forma_pagamento_id: cartaoPadrao ? String(cartaoPadrao.id) : '',
+      fornecedor_id: primeiroFornId ? String(primeiroFornId) : '',
       data_compra: new Date().toISOString().split('T')[0],
-      parcelas: 1,
-      fornecedor_lote: primeiroForn,
       observacao_lote: '',
-      valores_reais: valoresIniciais
+      valores_reais: valoresIniciais,
+      parcelas_por_oc: parcelasIniciais
     });
     setModalLoteAberto(true);
   };
@@ -190,7 +193,8 @@ const SolicitacaoCompras = () => {
 
     const itens_lote = selecionadosLote.map(id => ({
       solicitacao_id: id,
-      valor_real: Number(String(dadosLote.valores_reais[id] || 0).replace(',', '.'))
+      valor_real: Number(String(dadosLote.valores_reais[id] || 0).replace(',', '.')),
+      parcelas: Number(dadosLote.parcelas_por_oc[id] || 1)
     }));
 
     setSalvandoLote(true);
@@ -204,9 +208,8 @@ const SolicitacaoCompras = () => {
         },
         body: JSON.stringify({
           forma_pagamento_id: dadosLote.forma_pagamento_id,
+          fornecedor_id: dadosLote.fornecedor_id || null,
           data_compra: dadosLote.data_compra,
-          parcelas: Number(dadosLote.parcelas) || 1,
-          fornecedor_lote: dadosLote.fornecedor_lote,
           observacao_lote: dadosLote.observacao_lote,
           itens_lote
         })
@@ -226,6 +229,43 @@ const SolicitacaoCompras = () => {
       alert("Erro de comunicação com o servidor ao fechar lote.");
     } finally {
       setSalvandoLote(false);
+    }
+  };
+
+  const handleAlternarLiquidacaoSolicitacao = async (sol) => {
+    const estaLiquidado = sol.status_pagamento_compra === 'Liquidado';
+    const novoStatus = estaLiquidado ? 'Aberta' : 'Paga';
+    const textoConfirm = estaLiquidado
+      ? `Deseja estornar a liquidação da OC #${sol.id} para Em Aberto?`
+      : `Confirmar que todas as parcelas da OC #${sol.id} (${sol.lote_compra_codigo}) foram PAGAS / LIQUIDADAS?`;
+
+    if (!window.confirm(textoConfirm)) return;
+
+    setLiquidandoId(sol.id);
+    try {
+      const res = await fetch(`${API_URL}/fiscal/lotes-cartao/liquidar`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-usuario-nivel': obterUsuario()?.nivel || ''
+        },
+        body: JSON.stringify({
+          tipo_acao: 'solicitacao',
+          id_alvo: sol.id,
+          novo_status: novoStatus
+        })
+      });
+
+      const data = await res.json();
+      if (res.ok) {
+        carregarDados();
+      } else {
+        alert(`Erro: ${data.error || 'Falha ao atualizar liquidação.'}`);
+      }
+    } catch {
+      alert("Erro de comunicação com o servidor.");
+    } finally {
+      setLiquidandoId(null);
     }
   };
 
@@ -303,7 +343,7 @@ const SolicitacaoCompras = () => {
       setArquivosCotacao([]);
       carregarAnexosSolicitacao(data.id);
       setModalNova(true);
-    } catch (err) {
+    } catch {
       alert("Erro ao carregar dados para edição.");
     }
   };
@@ -449,7 +489,7 @@ const SolicitacaoCompras = () => {
         const err = await res.json();
         alert(`Erro: ${err.error || 'Sem permissão para excluir anexo.'}`);
       }
-    } catch (e) {
+    } catch {
       alert("Erro ao excluir anexo.");
     }
   };
@@ -518,7 +558,7 @@ const SolicitacaoCompras = () => {
         const err = await res.json();
         alert(`Erro: ${err.error || 'Sem permissão para excluir.'}`);
       }
-    } catch (err) {
+    } catch {
       alert("Erro ao excluir solicitação.");
     }
   };
@@ -551,7 +591,7 @@ const SolicitacaoCompras = () => {
           document.title = tituloOriginal;
         }, 1500);
       }, 350);
-    } catch (err) {
+    } catch {
       alert("Erro ao preparar documento para impressão.");
     }
   };
@@ -667,6 +707,10 @@ const SolicitacaoCompras = () => {
     const val = Number(String(dadosLote.valores_reais[s.id] || 0).replace(',', '.'));
     return acc + (isNaN(val) ? 0 : val);
   }, 0);
+
+  const qtdItensParceladosNoLote = solicitacoesDoLote.filter(
+    s => Number(dadosLote.parcelas_por_oc[s.id] || 1) > 1
+  ).length;
 
   const cartaoSelecionadoObj = formasPagamento.find(f => String(f.id) === String(dadosLote.forma_pagamento_id));
 
@@ -870,9 +914,9 @@ const SolicitacaoCompras = () => {
                     className="w-4 h-4 rounded accent-indigo-600 cursor-pointer"
                   />
                 </th>
-                <th className="p-5">Nº / Data</th>
+                <th className="p-5">Nº / Data / Lote</th>
                 <th className="p-5">Solicitante / Setor</th>
-                <th className="p-5">Fornecedor / NF & Boletos</th>
+                <th className="p-5">Fornecedor / Pagamento & NF</th>
                 <th className="p-5">Valores (Est. vs Real)</th>
                 <th className="p-5">Urgência</th>
                 <th className="p-5">Status (Dar Baixa)</th>
@@ -882,6 +926,10 @@ const SolicitacaoCompras = () => {
             <tbody className="divide-y divide-slate-100 text-xs">
               {solicitacoesPaginadas.map(s => {
                 const marcado = selecionadosLote.includes(s.id);
+                const temLote = Boolean(s.lote_compra_codigo);
+                const estaLiquidado = s.status_pagamento_compra === 'Liquidado';
+                const ehParcelado = Number(s.parcelas || 1) > 1 || s.status_pagamento_compra === 'Parcelado';
+
                 return (
                   <Fragment key={s.id}>
                     <tr className={`hover:bg-slate-50/60 transition-colors ${marcado ? 'bg-indigo-50/50' : itemExpandidoId === s.id ? 'bg-blue-50/30' : ''}`}>
@@ -903,13 +951,35 @@ const SolicitacaoCompras = () => {
                             </span>
                           )}
                         </div>
-                        {s.lote_compra_codigo && (
-                          <div className="mt-1">
-                            <span className="text-[9px] font-mono font-black text-purple-800 bg-purple-100 border border-purple-200 px-1.5 py-0.5 rounded">
+
+                        {temLote && (
+                          <div className="mt-1.5 flex flex-col gap-1">
+                            <span className="text-[9px] font-mono font-black text-purple-800 bg-purple-100 border border-purple-200 px-1.5 py-0.5 rounded w-max">
                               💳 {s.lote_compra_codigo}
                             </span>
+
+                            <div className="flex items-center gap-1 flex-wrap">
+                              {ehParcelado && (
+                                <span className="text-[9px] font-black text-amber-800 bg-amber-100 border border-amber-300 px-1.5 py-0.5 rounded uppercase">
+                                  🔄 Parcelado {s.parcelas}x
+                                </span>
+                              )}
+
+                              {s.status_pagamento_compra && (
+                                <span
+                                  className={`text-[9px] font-black px-1.5 py-0.5 rounded uppercase ${
+                                    estaLiquidado
+                                      ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                                      : 'bg-slate-100 text-slate-700 border border-slate-300'
+                                  }`}
+                                >
+                                  {estaLiquidado ? '✅ Liquidado' : '🟡 Em Aberto'}
+                                </span>
+                              )}
+                            </div>
                           </div>
                         )}
+
                         <div className="text-[10px] text-slate-400 font-bold mt-1.5">
                           {new Date(s.data_solicitacao).toLocaleDateString('pt-BR')}
                         </div>
@@ -936,8 +1006,28 @@ const SolicitacaoCompras = () => {
 
                         {s.forma_pagamento_nome && (
                           <div className="text-[10px] font-black text-indigo-700 mt-0.5">
-                            💳 {s.forma_pagamento_nome} {Number(s.parcelas) > 1 ? `(${s.parcelas}x)` : ''}
+                            💳 {s.forma_pagamento_nome} {Number(s.parcelas) > 1 ? `(${s.parcelas}x)` : '(1x)'}
                           </div>
+                        )}
+
+                        {temLote && (
+                          <button
+                            type="button"
+                            disabled={liquidandoId === s.id}
+                            onClick={() => handleAlternarLiquidacaoSolicitacao(s)}
+                            className={`mt-1.5 px-2 py-0.5 rounded-lg text-[9px] font-black uppercase border transition-all cursor-pointer ${
+                              estaLiquidado
+                                ? 'bg-slate-100 hover:bg-amber-50 text-slate-600 border-slate-300'
+                                : 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600 shadow-2xs'
+                            }`}
+                            title={estaLiquidado ? 'Clique para reabrir parcelas' : 'Marcar compra e todas as parcelas como pagas'}
+                          >
+                            {liquidandoId === s.id
+                              ? '...'
+                              : estaLiquidado
+                              ? '↩ Reabrir Pagto'
+                              : '💰 Liquidar / Marcar Pago'}
+                          </button>
                         )}
 
                         {s.nota_fiscal_numero && (
@@ -1182,26 +1272,30 @@ const SolicitacaoCompras = () => {
                                 </div>
                               </div>
 
-                              {s.nota_fiscal_numero && (
+                              {(s.nota_fiscal_numero || temLote) && (
                                 <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 text-xs space-y-1.5">
                                   <span className="text-[10px] font-black uppercase text-slate-500 block border-b pb-1">
                                     💰 Posição Financeira da Compra
                                   </span>
-                                  <div className="flex justify-between text-slate-700">
-                                    <span>Faturado NF:</span>
-                                    <strong className="font-mono text-emerald-700">
-                                      R$ {Number(s.nf_valor_total || s.valor_real || 0).toFixed(2)}
-                                    </strong>
-                                  </div>
-                                  <div className="flex justify-between text-slate-700">
-                                    <span>Boletos Gerados:</span>
-                                    <strong>{s.total_boletos || 0} parcela(s)</strong>
-                                  </div>
-                                  {s.proximo_vencimento_boleto && (
+                                  {temLote && (
+                                    <>
+                                      <div className="flex justify-between text-slate-700">
+                                        <span>Lote Cartão:</span>
+                                        <strong className="font-mono text-purple-800">{s.lote_compra_codigo}</strong>
+                                      </div>
+                                      <div className="flex justify-between text-slate-700">
+                                        <span>Condição / Status:</span>
+                                        <strong className={estaLiquidado ? 'text-emerald-700' : 'text-amber-700'}>
+                                          {s.parcelas || 1}x • {s.status_pagamento_compra || 'Em Aberto'}
+                                        </strong>
+                                      </div>
+                                    </>
+                                  )}
+                                  {s.nota_fiscal_numero && (
                                     <div className="flex justify-between text-slate-700">
-                                      <span>Próximo Vencimento:</span>
-                                      <strong className="text-amber-700">
-                                        {new Date(s.proximo_vencimento_boleto).toLocaleDateString('pt-BR')}
+                                      <span>Faturado NF:</span>
+                                      <strong className="font-mono text-emerald-700">
+                                        R$ {Number(s.nf_valor_total || s.valor_real || 0).toFixed(2)}
                                       </strong>
                                     </div>
                                   )}
@@ -1263,7 +1357,7 @@ const SolicitacaoCompras = () => {
       {/* ===================================================================== */}
       {modalLoteAberto && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center z-50 p-4 print:hidden">
-          <div className="bg-white w-full max-w-3xl rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
+          <div className="bg-white w-full max-w-4xl rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
             <div className="bg-indigo-900 p-5 text-white font-black uppercase text-xs tracking-widest flex justify-between items-center shrink-0">
               <span>💳 Fechar Lote de Compra no Cartão ({solicitacoesDoLote.length} Solicitação(ões))</span>
               <button onClick={() => setModalLoteAberto(false)} className="text-lg cursor-pointer">✕</button>
@@ -1271,9 +1365,9 @@ const SolicitacaoCompras = () => {
 
             <form onSubmit={handleConfirmarFechamentoLote} className="p-6 space-y-5 overflow-y-auto flex-1">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-indigo-50/60 p-4 rounded-2xl border border-indigo-100">
-                <div className="sm:col-span-2">
+                <div>
                   <label className="text-[10px] font-black text-indigo-900 uppercase block mb-1">
-                    💳 Cartão de Crédito / Meio Utilizado *
+                    💳 Cartão / Meio Utilizado *
                   </label>
                   <select
                     required
@@ -1290,22 +1384,25 @@ const SolicitacaoCompras = () => {
                   </select>
                   {cartaoSelecionadoObj && (cartaoSelecionadoObj.dia_fechamento || cartaoSelecionadoObj.dia_vencimento) && (
                     <span className="text-[10px] font-bold text-indigo-700 block mt-1">
-                      🗓️ Ciclo cadastrado: Fecha dia {cartaoSelecionadoObj.dia_fechamento || '-'} • Vence dia {cartaoSelecionadoObj.dia_vencimento || '-'}
+                      🗓️ Fecha dia {cartaoSelecionadoObj.dia_fechamento || '-'} • Vence dia {cartaoSelecionadoObj.dia_vencimento || '-'}
                     </span>
                   )}
                 </div>
 
                 <div>
                   <label className="text-[10px] font-black text-indigo-900 uppercase block mb-1">
-                    Parcelamento *
+                    🚚 Fornecedor Cadastrado do Lote
                   </label>
                   <select
-                    value={dadosLote.parcelas}
-                    onChange={e => setDadosLote({ ...dadosLote, parcelas: Number(e.target.value) })}
-                    className="w-full p-2.5 border-2 border-indigo-200 rounded-xl text-xs font-black bg-white text-slate-900"
+                    value={dadosLote.fornecedor_id}
+                    onChange={e => setDadosLote({ ...dadosLote, fornecedor_id: e.target.value })}
+                    className="w-full p-2.5 border-2 border-indigo-200 rounded-xl text-xs font-bold bg-white text-slate-900"
                   >
-                    {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 18, 24].map(n => (
-                      <option key={n} value={n}>{n === 1 ? '1x (À Vista na Fatura)' : `${n}x Parcelado`}</option>
+                    <option value="">Manter fornecedor de cada OC</option>
+                    {fornecedores.map(f => (
+                      <option key={f.id} value={f.id}>
+                        {f.nome_fantasia}
+                      </option>
                     ))}
                   </select>
                 </div>
@@ -1322,67 +1419,101 @@ const SolicitacaoCompras = () => {
                     className="w-full p-2.5 border border-slate-200 rounded-xl text-xs font-bold bg-white"
                   />
                 </div>
-
-                <div className="sm:col-span-2">
-                  <label className="text-[10px] font-black text-slate-500 uppercase block mb-1">
-                    Fornecedor / Plataforma do Lote (Ex: Mercado Livre, Amazon)
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="Opcional — mantém o fornecedor de cada OC se vazio"
-                    value={dadosLote.fornecedor_lote}
-                    onChange={e => setDadosLote({ ...dadosLote, fornecedor_lote: e.target.value })}
-                    className="w-full p-2.5 border border-slate-200 rounded-xl text-xs font-bold bg-white"
-                  />
-                </div>
               </div>
 
-              {/* LISTA DAS COMPRAS DO LOTE COM DESTINO E VALOR REAL EDITÁVEL */}
+              {/* LISTA DAS COMPRAS DO LOTE COM DESTINO, PARCELAS INDIVIDUAIS E VALOR REAL */}
               <div className="space-y-2">
-                <span className="text-[10px] font-black text-slate-500 uppercase tracking-wider block">
-                  Discriminação das Solicitações no Lote (Confirme o valor real pago em cada pedido):
-                </span>
+                <div className="flex flex-wrap justify-between items-center gap-2">
+                  <span className="text-[10px] font-black text-slate-500 uppercase tracking-wider">
+                    Discriminação das Solicitações no Lote (Defina parcelas e valor real de cada item):
+                  </span>
+                  {qtdItensParceladosNoLote > 0 && (
+                    <span className="text-[10px] font-black text-amber-800 bg-amber-100 border border-amber-300 px-2.5 py-0.5 rounded-full">
+                      🔄 {qtdItensParceladosNoLote} pedido(s) sinalizado(s) como PARCELADO
+                    </span>
+                  )}
+                </div>
 
                 <div className="border rounded-2xl overflow-hidden divide-y">
-                  {solicitacoesDoLote.map(s => (
-                    <div key={s.id} className="p-3 bg-white flex flex-col sm:flex-row justify-between sm:items-center gap-3">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-mono font-black text-xs text-blue-600 bg-blue-50 px-2 py-0.5 rounded">
-                            #{s.id}
-                          </span>
-                          <span className="text-[10px] font-black text-slate-700 uppercase">
-                            📍 {obterNomeSetorSolicitacao(s)}
-                          </span>
-                          {s.equipamento_nome && (
-                            <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded">
-                              ⚙️ {s.equipamento_nome}
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-[11px] text-slate-500 truncate mt-1">
-                          {s.motivo || 'Solicitação de compra'}
-                        </p>
-                      </div>
+                  {solicitacoesDoLote.map(s => {
+                    const parcelasItem = Number(dadosLote.parcelas_por_oc[s.id] || 1);
+                    const valorItem = Number(String(dadosLote.valores_reais[s.id] || 0).replace(',', '.'));
+                    const ehParceladoItem = parcelasItem > 1;
 
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span className="text-[10px] font-bold text-slate-400">Valor Real R$</span>
-                        <input
-                          type="number"
-                          step="0.01"
-                          required
-                          value={dadosLote.valores_reais[s.id] ?? ''}
-                          onChange={e =>
-                            setDadosLote(prev => ({
-                              ...prev,
-                              valores_reais: { ...prev.valores_reais, [s.id]: e.target.value }
-                            }))
-                          }
-                          className="w-28 p-2 border-2 border-slate-200 rounded-xl text-right font-mono font-black text-xs bg-slate-50 focus:border-indigo-500 focus:bg-white outline-none"
-                        />
+                    return (
+                      <div
+                        key={s.id}
+                        className={`p-3.5 flex flex-col lg:flex-row justify-between lg:items-center gap-3 ${
+                          ehParceladoItem ? 'bg-amber-50/40' : 'bg-white'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-mono font-black text-xs text-blue-600 bg-blue-50 px-2 py-0.5 rounded">
+                              #{s.id}
+                            </span>
+                            <span className="text-[10px] font-black text-slate-700 uppercase">
+                              📍 {obterNomeSetorSolicitacao(s)}
+                            </span>
+                            {s.equipamento_nome && (
+                              <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded">
+                                ⚙️ {s.equipamento_nome}
+                              </span>
+                            )}
+                            {ehParceladoItem && (
+                              <span className="text-[9px] font-black uppercase bg-amber-200 text-amber-900 px-2 py-0.5 rounded">
+                                🔄 Parcelado ({parcelasItem}x de R$ {(valorItem / parcelasItem).toFixed(2)})
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-500 truncate mt-1">
+                            {s.motivo || 'Solicitação de compra'}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                          <div>
+                            <label className="text-[9px] font-black text-slate-400 uppercase block">Parcelas</label>
+                            <select
+                              value={parcelasItem}
+                              onChange={e =>
+                                setDadosLote(prev => ({
+                                  ...prev,
+                                  parcelas_por_oc: { ...prev.parcelas_por_oc, [s.id]: Number(e.target.value) }
+                                }))
+                              }
+                              className={`p-2 border-2 rounded-xl font-black text-xs outline-none ${
+                                ehParceladoItem
+                                  ? 'border-amber-400 bg-amber-50 text-amber-900'
+                                  : 'border-slate-200 bg-slate-50 text-slate-800'
+                              }`}
+                            >
+                              {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 18, 24].map(n => (
+                                <option key={n} value={n}>{n === 1 ? '1x À vista' : `${n}x Parcelado`}</option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="text-[9px] font-black text-slate-400 uppercase block">Valor Real (R$)</label>
+                            <input
+                              type="number"
+                              step="0.01"
+                              required
+                              value={dadosLote.valores_reais[s.id] ?? ''}
+                              onChange={e =>
+                                setDadosLote(prev => ({
+                                  ...prev,
+                                  valores_reais: { ...prev.valores_reais, [s.id]: e.target.value }
+                                }))
+                              }
+                              className="w-28 p-2 border-2 border-slate-200 rounded-xl text-right font-mono font-black text-xs bg-slate-50 focus:border-indigo-500 focus:bg-white outline-none"
+                            />
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
 
@@ -1399,22 +1530,21 @@ const SolicitacaoCompras = () => {
                 />
               </div>
 
-              {/* RESUMO FINANCEIRO DO LOTE E DAS PARCELAS */}
+              {/* RESUMO FINANCEIRO DO LOTE */}
               <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-2xl flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
                 <div>
                   <span className="text-[10px] font-black text-emerald-800 uppercase block">
                     Projeção na Fatura do Cartão
                   </span>
                   <span className="text-xs font-bold text-emerald-900">
-                    {dadosLote.parcelas}x de{' '}
-                    <strong className="font-mono text-sm">
-                      R$ {(totalModalLote / Math.max(1, Number(dadosLote.parcelas))).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                    </strong>{' '}
-                    (vencimentos calculados pelo ciclo do cartão)
+                    {solicitacoesDoLote.length} solicitação(ões) •{' '}
+                    {qtdItensParceladosNoLote > 0
+                      ? `${qtdItensParceladosNoLote} parcelada(s) com vencimentos calculados pelo ciclo do cartão`
+                      : 'todas lançadas à vista (1x) na próxima fatura'}
                   </span>
                 </div>
                 <div className="text-right">
-                  <span className="text-[10px] font-black text-emerald-700 uppercase block">Total do Lote</span>
+                  <span className="text-[10px] font-black text-emerald-700 uppercase block">Total Geral do Lote</span>
                   <span className="text-xl font-black font-mono text-emerald-700">
                     R$ {totalModalLote.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </span>

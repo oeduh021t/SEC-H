@@ -3690,10 +3690,65 @@ app.delete('/api/estoque/:id', permitirApenas(['admin', 'coordenador']), (req, r
 });
 
 // -------------------------------------------------------------------------
-// NOTAS FISCAIS E BOLETOS (LISTAGEM, BUSCA, RASTREABILIDADE E MEIO PAGTO)
+// NOTAS FISCAIS E BOLETOS (LISTAGEM, VÍNCULO MÚLTIPLO OC/LOTE E MEIO PAGTO)
 // -------------------------------------------------------------------------
 
-// 1. Listagem principal com contadores, alertas financeiros e meio de pagamento
+// 0. Buscar itens consolidados de múltiplas Solicitações de Compra ou de um Lote (para importar na NF)
+app.get('/api/solicitacoes-compra/itens-para-nf', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
+    const idsParam = String(req.query.ids || '');
+    const loteParam = String(req.query.lote || '').trim();
+
+    const ids = idsParam
+        .split(',')
+        .map(v => Number(v.trim()))
+        .filter(n => !isNaN(n) && n > 0);
+
+    if (ids.length === 0 && !loteParam) {
+        return res.json([]);
+    }
+
+    const whereClause = ids.length > 0 ? 'sci.solicitacao_id IN (?)' : 'sc.lote_compra_codigo = ?';
+    const queryParam = ids.length > 0 ? [ids] : [loteParam];
+
+    const sql = `
+        SELECT 
+            sci.id AS sc_item_id,
+            sci.solicitacao_id,
+            sci.insumo_id,
+            sci.descricao,
+            sci.quantidade,
+            sci.valor_estimado,
+            sc.chamado_id,
+            sc.fornecedor_id,
+            sc.forma_pagamento_id,
+            sc.parcelas,
+            sc.lote_compra_codigo,
+            COALESCE(sc.setor_id, c.setor_id, e_sc.setor_id, e_ch.setor_id) AS setor_id_resolvido,
+            COALESCE(sc.equipamento_id, c.equipamento_id) AS equipamento_id_resolvido,
+            CONCAT_WS(' > ', sav.nome, sp.nome, s.nome) AS setor_destino,
+            ie.nome AS insumo_nome,
+            ie.referencia AS insumo_referencia,
+            ie.local_estoque_id
+        FROM solicitacoes_compra_itens sci
+        JOIN solicitacoes_compra sc ON sci.solicitacao_id = sc.id
+        LEFT JOIN chamados c ON sc.chamado_id = c.id
+        LEFT JOIN equipamentos e_sc ON sc.equipamento_id = e_sc.id
+        LEFT JOIN equipamentos e_ch ON c.equipamento_id = e_ch.id
+        LEFT JOIN setores s ON COALESCE(sc.setor_id, c.setor_id, e_sc.setor_id, e_ch.setor_id) = s.id
+        LEFT JOIN setores sp ON s.setor_pai_id = sp.id
+        LEFT JOIN setores sav ON sp.setor_pai_id = sav.id
+        LEFT JOIN itens_estoque ie ON sci.insumo_id = ie.id
+        WHERE ${whereClause}
+        ORDER BY sci.solicitacao_id ASC, sci.id ASC
+    `;
+
+    db.query(sql, queryParam, (err, rows) => {
+        if (err) return res.status(500).json({ error: err.message });
+        res.json(rows || []);
+    });
+});
+
+// 1. Listagem principal com contadores, múltiplas OCs/OSs vinculadas e meio de pagamento
 app.get('/api/notas-fiscais', permitirApenas(['admin', 'coordenador']), (req, res) => {
     const query = `
         SELECT 
@@ -3704,12 +3759,18 @@ app.get('/api/notas-fiscais', permitirApenas(['admin', 'coordenador']), (req, re
             fp.ultimos_digitos AS forma_pagamento_digitos,
             COALESCE(nf.solicitacao_compra_id, sc.id) AS solicitacao_compra_id,
             COALESCE(nf.chamado_id, sc.chamado_id) AS os_vinculada_id,
+            (SELECT GROUP_CONCAT(DISTINCT nfs.solicitacao_compra_id ORDER BY nfs.solicitacao_compra_id SEPARATOR ',')
+             FROM notas_fiscais_solicitacoes nfs WHERE nfs.nota_fiscal_id = nf.id) AS solicitacoes_vinculadas_ids,
+            (SELECT GROUP_CONCAT(DISTINCT sc_all.chamado_id ORDER BY sc_all.chamado_id SEPARATOR ',')
+             FROM notas_fiscais_solicitacoes nfs2
+             JOIN solicitacoes_compra sc_all ON nfs2.solicitacao_compra_id = sc_all.id
+             WHERE nfs2.nota_fiscal_id = nf.id AND sc_all.chamado_id IS NOT NULL) AS oss_vinculadas_ids,
             c.titulo AS os_titulo,
             COALESCE(s.nome, s_sc.nome) AS setor_nome,
             COALESCE(e.nome, e_sc.nome) AS equipamento_nome,
             COALESCE(e.patrimonio, e_sc.patrimonio) AS equipamento_patrimonio,
-            oe.codigo_orcamento,
-            COUNT(b.id) AS total_boletos,
+            COALESCE(oe_nf.codigo_orcamento, oe.codigo_orcamento) AS codigo_orcamento,
+            COUNT(DISTINCT b.id) AS total_boletos,
             SUM(CASE WHEN b.status_pagamento != 'Pago' AND b.data_vencimento < CURDATE() THEN 1 ELSE 0 END) AS boletos_atrasados,
             SUM(CASE WHEN b.status_pagamento != 'Pago' AND b.data_vencimento BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 5 DAY) THEN 1 ELSE 0 END) AS boletos_vencendo_breve,
             MIN(CASE WHEN b.status_pagamento != 'Pago' THEN b.data_vencimento ELSE NULL END) AS proximo_vencimento
@@ -3722,6 +3783,7 @@ app.get('/api/notas-fiscais', permitirApenas(['admin', 'coordenador']), (req, re
         LEFT JOIN setores s_sc ON sc.setor_id = s_sc.id
         LEFT JOIN equipamentos e ON nf.equipamento_id = e.id
         LEFT JOIN equipamentos e_sc ON sc.equipamento_id = e_sc.id
+        LEFT JOIN orcamentos_externos oe_nf ON nf.orcamento_externo_id = oe_nf.id
         LEFT JOIN orcamentos_externos oe ON sc.orcamento_externo_id = oe.id
         LEFT JOIN boletos b ON b.nota_fiscal_id = nf.id
         GROUP BY nf.id
@@ -3749,7 +3811,7 @@ app.get('/api/notas-fiscais/:id/boletos', permitirApenas(['admin', 'coordenador'
     });
 });
 
-// 3. Cadastro completo: Nota Fiscal, OC, OS/Setor/Ativo, Meio de Pagamento, Estoque e Boletos
+// 3. Cadastro completo: Nota Fiscal, Múltiplas OCs/Lote, Orçamento, OS/Setor/Ativo, Pagamento, Itens e Boletos
 app.post('/api/notas-fiscais', permitirApenas(['admin', 'coordenador']), uploadDocumento.fields([
     { name: 'xml', maxCount: 1 },
     { name: 'danfe', maxCount: 1 }
@@ -3757,11 +3819,32 @@ app.post('/api/notas-fiscais', permitirApenas(['admin', 'coordenador']), uploadD
     const {
         numero_nf, serie, chave_acesso, fornecedor_id,
         data_emissao, data_recebimento, valor_total, descricao,
-        status, itens, boletos, solicitacao_compra_id, chamado_id,
-        setor_id, equipamento_id, forma_pagamento_id, parcelas
+        status, itens, boletos,
+        solicitacao_compra_id, solicitacoes_compra_ids, lote_compra_codigo,
+        orcamento_externo_id, chamado_id, setor_id, equipamento_id,
+        forma_pagamento_id, parcelas, dar_entrada_estoque
     } = req.body;
 
-    const v_solicitacao = solicitacao_compra_id && solicitacao_compra_id !== "" && solicitacao_compra_id !== "null" ? Number(solicitacao_compra_id) : null;
+    // Monta lista consolidada de OCs vinculadas (suporta tanto lista múltipla quanto ID único legado)
+    let listaScIds = [];
+    if (solicitacoes_compra_ids) {
+        try {
+            const parsed = typeof solicitacoes_compra_ids === 'string'
+                ? JSON.parse(solicitacoes_compra_ids)
+                : solicitacoes_compra_ids;
+            if (Array.isArray(parsed)) {
+                listaScIds = parsed.map(Number).filter(n => !isNaN(n) && n > 0);
+            }
+        } catch { listaScIds = []; }
+    }
+    if (listaScIds.length === 0 && solicitacao_compra_id && solicitacao_compra_id !== "" && solicitacao_compra_id !== "null") {
+        const unico = Number(solicitacao_compra_id);
+        if (!isNaN(unico) && unico > 0) listaScIds = [unico];
+    }
+
+    const v_solicitacao = listaScIds.length > 0 ? listaScIds[0] : null;
+    const v_lote = lote_compra_codigo && lote_compra_codigo.trim() !== "" ? lote_compra_codigo.trim() : null;
+    const v_orcamento = orcamento_externo_id && orcamento_externo_id !== "" && orcamento_externo_id !== "null" ? Number(orcamento_externo_id) : null;
     const v_chamado = chamado_id && chamado_id !== "" && chamado_id !== "null" ? Number(chamado_id) : null;
     const v_setor = setor_id && setor_id !== "" && setor_id !== "null" ? Number(setor_id) : null;
     const v_equip = equipamento_id && equipamento_id !== "" && equipamento_id !== "null" ? Number(equipamento_id) : null;
@@ -3769,6 +3852,7 @@ app.post('/api/notas-fiscais', permitirApenas(['admin', 'coordenador']), uploadD
     const v_parcelas = parcelas ? Math.max(1, Number(parcelas)) : 1;
     const v_valor = valor_total !== undefined && valor_total !== null && valor_total !== '' ? Number(valor_total) : 0.00;
     const v_status = status || 'Pendente';
+    const deveCreditarEstoque = dar_entrada_estoque === true || dar_entrada_estoque === 'true' || dar_entrada_estoque === '1';
 
     const url_xml = req.files && req.files['xml'] && req.files['xml'][0] ? `/uploads/${req.files['xml'][0].filename}` : null;
     const url_danfe = req.files && req.files['danfe'] && req.files['danfe'][0] ? `/uploads/${req.files['danfe'][0].filename}` : null;
@@ -3788,8 +3872,8 @@ app.post('/api/notas-fiscais', permitirApenas(['admin', 'coordenador']), uploadD
 
         const queryNF = `
             INSERT INTO notas_fiscais 
-            (numero_nf, serie, chave_acesso, fornecedor_id, solicitacao_compra_id, chamado_id, setor_id, equipamento_id, data_emissao, data_recebimento, valor_total, forma_pagamento_id, parcelas, descricao, status, url_xml, url_danfe)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (numero_nf, serie, chave_acesso, fornecedor_id, solicitacao_compra_id, lote_compra_codigo, orcamento_externo_id, chamado_id, setor_id, equipamento_id, data_emissao, data_recebimento, valor_total, forma_pagamento_id, parcelas, descricao, status, url_xml, url_danfe)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `;
         const valuesNF = [
             numero_nf,
@@ -3797,6 +3881,8 @@ app.post('/api/notas-fiscais', permitirApenas(['admin', 'coordenador']), uploadD
             chave_acesso || null,
             Number(fornecedor_id),
             v_solicitacao,
+            v_lote,
+            v_orcamento,
             v_chamado,
             v_setor,
             v_equip,
@@ -3818,22 +3904,61 @@ app.post('/api/notas-fiscais', permitirApenas(['admin', 'coordenador']), uploadD
 
             const notaFiscalId = resultNF.insertId;
 
-            // Passo 1: Atualiza Ordem de Compra + apropria custo na OS e no Prontuário do Equipamento
+            // Passo 1: Atualiza múltiplas OCs, Orçamento Externo, OSs envolvidas e Prontuário
             const tratarVinculosRastreabilidade = (callbackPasso1) => {
                 const tarefas = [];
 
-                if (v_solicitacao) {
+                if (listaScIds.length > 0) {
+                    const valuesVinculo = listaScIds.map(scId => [notaFiscalId, scId]);
+                    tarefas.push(new Promise((resolve) => {
+                        conn.query(
+                            'INSERT IGNORE INTO notas_fiscais_solicitacoes (nota_fiscal_id, solicitacao_compra_id) VALUES ?',
+                            [valuesVinculo],
+                            () => resolve()
+                        );
+                    }));
+
                     tarefas.push(new Promise((resolve) => {
                         conn.query(
                             `UPDATE solicitacoes_compra 
                              SET status = 'Entregue',
                                  nota_fiscal_id = ?,
                                  nota_fiscal_numero = ?,
-                                 valor_real = IF(? > 0, ?, valor_real),
-                                 forma_pagamento_id = COALESCE(?, forma_pagamento_id),
-                                 parcelas = ?
-                             WHERE id = ?`,
-                            [notaFiscalId, numero_nf, v_valor, v_valor, v_fp, v_parcelas, v_solicitacao],
+                                 valor_real = IF(? = 1 AND ? > 0 AND COALESCE(valor_real, 0) = 0, ?, valor_real),
+                                 forma_pagamento_id = COALESCE(?, forma_pagamento_id)
+                             WHERE id IN (?)`,
+                            [notaFiscalId, numero_nf, listaScIds.length, v_valor, v_valor, v_fp, listaScIds],
+                            () => resolve()
+                        );
+                    }));
+
+                    // Registra histórico nas OSs vinculadas às OCs faturadas
+                    tarefas.push(new Promise((resolve) => {
+                        conn.query(
+                            `SELECT DISTINCT id, chamado_id FROM solicitacoes_compra WHERE id IN (?) AND chamado_id IS NOT NULL`,
+                            [listaScIds],
+                            (errOs, rowsOs) => {
+                                if (errOs || !rowsOs || rowsOs.length === 0) return resolve();
+                                const logsOs = rowsOs.map(r => new Promise((resLog) => {
+                                    const msgLog = `[🧾 VÍNCULO FISCAL] Nota Fiscal #${numero_nf} lançada (${v_status}) faturando a OC #${r.id}.`;
+                                    conn.query(
+                                        `INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro)
+                                         VALUES (?, 'Fiscal / Compras', ?, 'Em Atendimento', NOW())`,
+                                        [r.chamado_id, msgLog],
+                                        () => resLog()
+                                    );
+                                }));
+                                Promise.all(logsOs).then(() => resolve());
+                            }
+                        );
+                    }));
+                }
+
+                if (v_orcamento) {
+                    tarefas.push(new Promise((resolve) => {
+                        conn.query(
+                            `UPDATE orcamentos_externos SET nota_fiscal_id = ?, nota_fiscal_numero = ? WHERE id = ?`,
+                            [notaFiscalId, numero_nf, v_orcamento],
                             () => resolve()
                         );
                     }));
@@ -3849,7 +3974,7 @@ app.post('/api/notas-fiscais', permitirApenas(['admin', 'coordenador']), uploadD
                              WHERE id = ?`,
                             [v_valor, Number(fornecedor_id), numero_nf, v_chamado],
                             () => {
-                                const msgLog = `[🧾 VÍNCULO FISCAL] Nota Fiscal #${numero_nf} lançada (${v_status}) no valor de R$ ${v_valor.toFixed(2)}${v_solicitacao ? ` (Ref. OC #${v_solicitacao})` : ''}.`;
+                                const msgLog = `[🧾 VÍNCULO FISCAL] Nota Fiscal #${numero_nf} lançada (${v_status}) no valor de R$ ${v_valor.toFixed(2)}.`;
                                 conn.query(
                                     `INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro)
                                      VALUES (?, 'Fiscal / Compras', ?, 'Em Atendimento', NOW())`,
@@ -3876,7 +4001,7 @@ app.post('/api/notas-fiscais', permitirApenas(['admin', 'coordenador']), uploadD
                 Promise.all(tarefas).then(() => callbackPasso1());
             };
 
-            // Passo 2: Gravação de Boletos em Lote (herdando forma_pagamento_id)
+            // Passo 2: Gravação de Boletos em Lote
             const tratarBoletos = (callbackPasso2) => {
                 if (!listaBoletos || !Array.isArray(listaBoletos) || listaBoletos.length === 0) {
                     return callbackPasso2();
@@ -3900,14 +4025,14 @@ app.post('/api/notas-fiscais', permitirApenas(['admin', 'coordenador']), uploadD
                 conn.query(queryBoleto, [valoresBoletos], () => callbackPasso2());
             };
 
-            // Passo 3: Processamento dos Itens de Estoque
+            // Passo 3: Gravação dos Itens da Nota (e entrada no Estoque somente se deveCreditarEstoque === true)
             tratarVinculosRastreabilidade(() => {
                 tratarBoletos(() => {
                     if (!listaItens || !Array.isArray(listaItens) || listaItens.length === 0) {
                         return conn.commit((errCommit) => {
                             if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
                             conn.release();
-                            return res.status(201).json({ message: "Nota Fiscal, vínculos e rateio cadastrados com sucesso!", id: notaFiscalId });
+                            return res.status(201).json({ message: "Nota Fiscal e vínculos cadastrados com sucesso!", id: notaFiscalId });
                         });
                     }
 
@@ -3917,32 +4042,60 @@ app.post('/api/notas-fiscais', permitirApenas(['admin', 'coordenador']), uploadD
                             return conn.commit((errCommit) => {
                                 if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
                                 conn.release();
-                                return res.status(201).json({ message: "Nota Fiscal, itens, estoque e títulos lançados com sucesso! 📦🧾", id: notaFiscalId });
+                                return res.status(201).json({
+                                    message: deveCreditarEstoque
+                                        ? "Nota Fiscal, itens e entrada no estoque salvos com sucesso! 📦🧾"
+                                        : "Nota Fiscal e itens das OCs vinculados com sucesso (sem movimentar saldo de estoque)! 🧾✅",
+                                    id: notaFiscalId
+                                });
                             });
                         }
 
                         const item = listaItens[index];
                         const qtd = Number(item.quantidade || 0);
                         const vUnit = Number(item.valor_unitario || 0);
+                        const vTotalItem = Number((qtd * vUnit).toFixed(2));
+                        const scOrigemId = item.solicitacao_compra_id ? Number(item.solicitacao_compra_id) : v_solicitacao;
+                        const osOrigemId = item.chamado_id ? Number(item.chamado_id) : v_chamado;
+                        const descItem = (item.nome || item.descricao || 'Item da Nota').trim();
 
                         if (qtd <= 0) {
                             index++;
                             return processarProximoItemNF();
                         }
 
-                        const registrarHistoricoEntrada = (finalItemId) => {
-                            const qEntrada = `
-                                INSERT INTO itens_estoque_entradas (item_id, nota_fiscal_id, quantidade, valor_unitario, num_nota, data_entrada)
-                                VALUES (?, ?, ?, ?, ?, NOW())
+                        const gravarLinhaItemNf = (finalItemId) => {
+                            const qNfItem = `
+                                INSERT INTO notas_fiscais_itens 
+                                (nota_fiscal_id, solicitacao_compra_id, chamado_id, item_id, descricao_item, quantidade, valor_unitario, valor_total_item)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                             `;
-                            conn.query(qEntrada, [finalItemId, notaFiscalId, qtd, vUnit, numero_nf], (errEnt) => {
-                                if (errEnt) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errEnt.message }); });
-                                index++;
-                                processarProximoItemNF();
+                            conn.query(qNfItem, [notaFiscalId, scOrigemId, osOrigemId, finalItemId, descItem, qtd, vUnit, vTotalItem], (errNfi) => {
+                                if (errNfi) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errNfi.message }); });
+
+                                if (!deveCreditarEstoque || !finalItemId) {
+                                    index++;
+                                    return processarProximoItemNF();
+                                }
+
+                                const qEntrada = `
+                                    INSERT INTO itens_estoque_entradas (item_id, nota_fiscal_id, quantidade, valor_unitario, num_nota, data_entrada)
+                                    VALUES (?, ?, ?, ?, ?, NOW())
+                                `;
+                                conn.query(qEntrada, [finalItemId, notaFiscalId, qtd, vUnit, numero_nf], (errEnt) => {
+                                    if (errEnt) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errEnt.message }); });
+                                    index++;
+                                    processarProximoItemNF();
+                                });
                             });
                         };
 
                         if (item.item_id) {
+                            const itemIdNum = Number(item.item_id);
+                            if (!deveCreditarEstoque) {
+                                return gravarLinhaItemNf(itemIdNum);
+                            }
+
                             const qUpdate = `
                                 UPDATE itens_estoque 
                                 SET quantidade = quantidade + ?, 
@@ -3950,12 +4103,15 @@ app.post('/api/notas-fiscais', permitirApenas(['admin', 'coordenador']), uploadD
                                     data_atualizacao = NOW()
                                 WHERE id = ?
                             `;
-                            conn.query(qUpdate, [qtd, vUnit, vUnit, Number(item.item_id)], (errUp) => {
+                            conn.query(qUpdate, [qtd, vUnit, vUnit, itemIdNum], (errUp) => {
                                 if (errUp) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUp.message }); });
-                                registrarHistoricoEntrada(Number(item.item_id));
+                                gravarLinhaItemNf(itemIdNum);
                             });
                         } else {
-                            const nomeInsumo = (item.nome || 'Novo Insumo').trim();
+                            if (!deveCreditarEstoque) {
+                                return gravarLinhaItemNf(null);
+                            }
+
                             const refInsumo = item.referencia && item.referencia.trim() !== '' ? item.referencia.trim() : null;
                             const localEstoqueId = item.local_estoque_id ? Number(item.local_estoque_id) : null;
 
@@ -3963,9 +4119,9 @@ app.post('/api/notas-fiscais', permitirApenas(['admin', 'coordenador']), uploadD
                                 INSERT INTO itens_estoque (nome, referencia, quantidade, valor_unitario, local_estoque_id, data_cadastro, data_atualizacao)
                                 VALUES (?, ?, ?, ?, ?, NOW(), NOW())
                             `;
-                            conn.query(qInsert, [nomeInsumo, refInsumo, qtd, vUnit, localEstoqueId], (errIns, resIns) => {
+                            conn.query(qInsert, [descItem, refInsumo, qtd, vUnit, localEstoqueId], (errIns, resIns) => {
                                 if (errIns) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errIns.message }); });
-                                registrarHistoricoEntrada(resIns.insertId);
+                                gravarLinhaItemNf(resIns.insertId);
                             });
                         }
                     };
@@ -3977,20 +4133,37 @@ app.post('/api/notas-fiscais', permitirApenas(['admin', 'coordenador']), uploadD
     });
 });
 
-// 4. Atualizar dados, meio de pagamento e vínculos de Nota Fiscal existente (Única rota PUT)
+// 4. Atualizar dados, meio de pagamento e múltiplos vínculos de Nota Fiscal existente
 app.put('/api/notas-fiscais/:id', permitirApenas(['admin', 'coordenador']), (req, res) => {
     const { id } = req.params;
     const {
         numero_nf, serie, chave_acesso, fornecedor_id,
         data_emissao, data_recebimento, valor_total, descricao,
-        status, solicitacao_compra_id, chamado_id,
+        status, solicitacao_compra_id, solicitacoes_compra_ids,
+        lote_compra_codigo, orcamento_externo_id, chamado_id,
         setor_id, equipamento_id, forma_pagamento_id, parcelas
     } = req.body;
+
+    let listaScIds = [];
+    if (Array.isArray(solicitacoes_compra_ids)) {
+        listaScIds = solicitacoes_compra_ids.map(Number).filter(n => !isNaN(n) && n > 0);
+    } else if (typeof solicitacoes_compra_ids === 'string' && solicitacoes_compra_ids.trim() !== '') {
+        try {
+            const parsed = JSON.parse(solicitacoes_compra_ids);
+            if (Array.isArray(parsed)) listaScIds = parsed.map(Number).filter(n => !isNaN(n) && n > 0);
+        } catch {}
+    }
+    if (listaScIds.length === 0 && solicitacao_compra_id && solicitacao_compra_id !== "" && solicitacao_compra_id !== "null") {
+        const unico = Number(solicitacao_compra_id);
+        if (!isNaN(unico) && unico > 0) listaScIds = [unico];
+    }
 
     const v_fornecedor = fornecedor_id ? Number(fornecedor_id) : null;
     const v_valor = valor_total !== undefined && valor_total !== null && valor_total !== '' ? Number(valor_total) : 0.00;
     const v_status = status || 'Pendente';
-    const v_solicitacao = solicitacao_compra_id && solicitacao_compra_id !== "" && solicitacao_compra_id !== "null" ? Number(solicitacao_compra_id) : null;
+    const v_solicitacao = listaScIds.length > 0 ? listaScIds[0] : null;
+    const v_lote = lote_compra_codigo && lote_compra_codigo.trim() !== "" ? lote_compra_codigo.trim() : null;
+    const v_orcamento = orcamento_externo_id && orcamento_externo_id !== "" && orcamento_externo_id !== "null" ? Number(orcamento_externo_id) : null;
     const v_chamado = chamado_id && chamado_id !== "" && chamado_id !== "null" ? Number(chamado_id) : null;
     const v_setor = setor_id && setor_id !== "" && setor_id !== "null" ? Number(setor_id) : null;
     const v_equip = equipamento_id && equipamento_id !== "" && equipamento_id !== "null" ? Number(equipamento_id) : null;
@@ -4007,6 +4180,8 @@ app.put('/api/notas-fiscais/:id', permitirApenas(['admin', 'coordenador']), (req
                 chave_acesso = ?, 
                 fornecedor_id = ?, 
                 solicitacao_compra_id = ?,
+                lote_compra_codigo = ?,
+                orcamento_externo_id = ?,
                 chamado_id = ?,
                 setor_id = ?,
                 equipamento_id = ?,
@@ -4021,7 +4196,7 @@ app.put('/api/notas-fiscais/:id', permitirApenas(['admin', 'coordenador']), (req
         `;
         const valuesUpdate = [
             numero_nf, serie || null, chave_acesso || null, v_fornecedor,
-            v_solicitacao, v_chamado, v_setor, v_equip,
+            v_solicitacao, v_lote, v_orcamento, v_chamado, v_setor, v_equip,
             data_emissao, data_recebimento || null, v_valor, v_fp, v_parcelas,
             v_status, descricao || null, id
         ];
@@ -4031,35 +4206,49 @@ app.put('/api/notas-fiscais/:id', permitirApenas(['admin', 'coordenador']), (req
                 return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUp.message }); });
             }
 
-            conn.query(`UPDATE solicitacoes_compra SET nota_fiscal_id = NULL WHERE nota_fiscal_id = ?`, [id], (errLimpa) => {
-                if (errLimpa) {
-                    return conn.rollback(() => { conn.release(); res.status(500).json({ error: errLimpa.message }); });
-                }
+            conn.query(`DELETE FROM notas_fiscais_solicitacoes WHERE nota_fiscal_id = ?`, [id], () => {
+                conn.query(`UPDATE solicitacoes_compra SET nota_fiscal_id = NULL WHERE nota_fiscal_id = ?`, [id], (errLimpa) => {
+                    if (errLimpa) {
+                        return conn.rollback(() => { conn.release(); res.status(500).json({ error: errLimpa.message }); });
+                    }
 
-                if (v_solicitacao) {
-                    conn.query(
-                        `UPDATE solicitacoes_compra SET nota_fiscal_id = ?, nota_fiscal_numero = ?, status = 'Entregue', forma_pagamento_id = COALESCE(?, forma_pagamento_id) WHERE id = ?`,
-                        [id, numero_nf, v_fp, v_solicitacao]
-                    );
-                }
+                    if (listaScIds.length > 0) {
+                        const valuesVinculo = listaScIds.map(scId => [Number(id), scId]);
+                        conn.query(
+                            'INSERT IGNORE INTO notas_fiscais_solicitacoes (nota_fiscal_id, solicitacao_compra_id) VALUES ?',
+                            [valuesVinculo]
+                        );
+                        conn.query(
+                            `UPDATE solicitacoes_compra SET nota_fiscal_id = ?, nota_fiscal_numero = ?, status = 'Entregue', forma_pagamento_id = COALESCE(?, forma_pagamento_id) WHERE id IN (?)`,
+                            [id, numero_nf, v_fp, listaScIds]
+                        );
+                    }
 
-                if (v_chamado) {
-                    conn.query(
-                        `UPDATE chamados SET custo_servico = GREATEST(COALESCE(custo_servico, 0), ?), nf_referencia = ? WHERE id = ?`,
-                        [v_valor, numero_nf, v_chamado]
-                    );
-                    const msgLog = `[🧾 VÍNCULO FISCAL ATUALIZADO] Nota Fiscal #${numero_nf} vinculada a esta OS. Status: ${v_status} | Valor: R$ ${v_valor.toFixed(2)}.`;
-                    conn.query(
-                        `INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro)
-                         VALUES (?, 'Sistema / Faturamento', ?, 'Em Atendimento', NOW())`,
-                        [v_chamado, msgLog]
-                    );
-                }
+                    if (v_orcamento) {
+                        conn.query(
+                            `UPDATE orcamentos_externos SET nota_fiscal_id = ?, nota_fiscal_numero = ? WHERE id = ?`,
+                            [id, numero_nf, v_orcamento]
+                        );
+                    }
 
-                conn.commit((errCommit) => {
-                    if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
-                    conn.release();
-                    res.json({ message: "Nota Fiscal, meio de pagamento e vínculos atualizados com sucesso! 📝✅" });
+                    if (v_chamado) {
+                        conn.query(
+                            `UPDATE chamados SET custo_servico = GREATEST(COALESCE(custo_servico, 0), ?), nf_referencia = ? WHERE id = ?`,
+                            [v_valor, numero_nf, v_chamado]
+                        );
+                        const msgLog = `[🧾 VÍNCULO FISCAL ATUALIZADO] Nota Fiscal #${numero_nf} vinculada a esta OS. Status: ${v_status} | Valor: R$ ${v_valor.toFixed(2)}.`;
+                        conn.query(
+                            `INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro)
+                             VALUES (?, 'Sistema / Faturamento', ?, 'Em Atendimento', NOW())`,
+                            [v_chamado, msgLog]
+                        );
+                    }
+
+                    conn.commit((errCommit) => {
+                        if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
+                        conn.release();
+                        res.json({ message: "Nota Fiscal, meio de pagamento e vínculos atualizados com sucesso! 📝✅" });
+                    });
                 });
             });
         });
@@ -4096,18 +4285,46 @@ app.patch('/api/notas-fiscais/:id/anexos', permitirApenas(['admin', 'coordenador
 // 6. Cadastrar boleto avulso na nota
 app.post('/api/boletos', permitirApenas(['admin', 'coordenador']), uploadDocumento.single('boleto_pdf'), (req, res) => {
     const { nota_fiscal_id, forma_pagamento_id, parcela, codigo_barras, linha_digitavel, valor_boleto, data_vencimento } = req.body;
+
+    const nfIdNum = Number(nota_fiscal_id);
+    const valorNum = Number(String(valor_boleto ?? '').replace(',', '.'));
+    const fpNum = forma_pagamento_id && forma_pagamento_id !== '' && forma_pagamento_id !== 'null'
+        ? Number(forma_pagamento_id)
+        : null;
+
+    if (!Number.isInteger(nfIdNum) || nfIdNum <= 0) {
+        return res.status(400).json({ error: 'Nota fiscal inválida ao incluir boleto.' });
+    }
+
+    if (!Number.isFinite(valorNum) || valorNum <= 0) {
+        return res.status(400).json({ error: 'Informe um valor de boleto válido maior que zero.' });
+    }
+
+    if (!data_vencimento) {
+        return res.status(400).json({ error: 'Informe a data de vencimento do boleto.' });
+    }
+
+    const v_fp = fpNum !== null && Number.isInteger(fpNum) && fpNum > 0 ? fpNum : null;
     const url_boleto_pdf = req.file ? `/uploads/${req.file.filename}` : null;
-    const v_fp = forma_pagamento_id && forma_pagamento_id !== "" ? Number(forma_pagamento_id) : null;
 
     const query = `
         INSERT INTO boletos (nota_fiscal_id, forma_pagamento_id, parcela, codigo_barras, linha_digitavel, valor_boleto, data_vencimento, url_boleto_pdf)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `;
-    const values = [Number(nota_fiscal_id), v_fp, parcela || '1/1', codigo_barras || null, linha_digitavel || null, Number(valor_boleto), data_vencimento, url_boleto_pdf];
+    const values = [
+        nfIdNum,
+        v_fp,
+        parcela || '1/1',
+        codigo_barras || null,
+        linha_digitavel || null,
+        valorNum,
+        data_vencimento,
+        url_boleto_pdf
+    ];
 
     db.query(query, values, (err, result) => {
         if (err) return res.status(500).json({ error: err.message });
-        res.status(201).json({ message: "Boleto anexado com sucesso!", id: result.insertId });
+        res.status(201).json({ message: 'Boleto anexado com sucesso!', id: result.insertId });
     });
 });
 
@@ -4139,197 +4356,6 @@ app.delete('/api/notas-fiscais/:id', permitirApenas(['admin', 'coordenador']), (
     db.query(`DELETE FROM notas_fiscais WHERE id = ?`, [id], (err) => {
         if (err) return res.status(500).json({ error: err.message });
         res.json({ message: "Nota Fiscal e seus boletos associados foram deletados!" });
-    });
-});
-
-// 📎 NOVA ROTA: ANEXAR / ATUALIZAR DANFE (ESCANEADO) E XML EM NOTA JÁ EXISTENTE
-app.patch('/api/notas-fiscais/:id/anexos', permitirApenas(['admin', 'coordenador']), uploadDocumento.fields([
-    { name: 'xml', maxCount: 1 },
-    { name: 'danfe', maxCount: 1 }
-]), (req, res) => {
-    const { id } = req.params;
-
-    const url_xml = req.files && req.files['xml'] && req.files['xml'][0] 
-        ? `/uploads/${req.files['xml'][0].filename}` 
-        : null;
-
-    const url_danfe = req.files && req.files['danfe'] && req.files['danfe'][0] 
-        ? `/uploads/${req.files['danfe'][0].filename}` 
-        : null;
-
-    if (!url_xml && !url_danfe) {
-        return res.status(400).json({ error: "Nenhum arquivo enviado para anexo." });
-    }
-
-    // COALESCE garante que se você só anexar o DANFE, ele não apaga o XML que já existia (e vice-versa)
-    const query = `
-        UPDATE notas_fiscais 
-        SET url_danfe = COALESCE(?, url_danfe),
-            url_xml = COALESCE(?, url_xml)
-        WHERE id = ?
-    `;
-
-    db.query(query, [url_danfe, url_xml, id], (err, result) => {
-        if (err) {
-            console.error("❌ Erro ao anexar arquivos na nota fiscal:", err.message);
-            return res.status(500).json({ error: err.message });
-        }
-
-        if (result.affectedRows === 0) {
-            return res.status(404).json({ error: "Nota Fiscal não encontrada." });
-        }
-
-        res.json({ 
-            message: "Anexos vinculados à nota fiscal com sucesso! 📄✅",
-            url_danfe,
-            url_xml
-        });
-    });
-});
-
-app.post('/api/boletos', permitirApenas(['admin', 'coordenador']), uploadDocumento.single('boleto_pdf'), (req, res) => {
-    const { nota_fiscal_id, parcela, codigo_barras, linha_digitavel, valor_boleto, data_vencimento } = req.body;
-    const url_boleto_pdf = req.file ? `/uploads/${req.file.filename}` : null;
-
-    const query = `
-        INSERT INTO boletos (nota_fiscal_id, parcela, codigo_barras, linha_digitavel, valor_boleto, data_vencimento, url_boleto_pdf)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-    `;
-    const values = [Number(nota_fiscal_id), parcela || '1/1', codigo_barras || null, linha_digitavel || null, Number(valor_boleto), data_vencimento, url_boleto_pdf];
-
-    db.query(query, values, (err, result) => {
-        if (err) return res.status(500).json({ error: err.message });
-        res.status(201).json({ message: "Boleto anexado com sucesso!", id: result.insertId });
-    });
-});
-
-app.patch('/api/boletos/:id/pagar', permitirApenas(['admin', 'coordenador']), uploadDocumento.single('comprovante_pdf'), (req, res) => {
-    const { id } = req.params;
-    const { data_pagamento } = req.body;
-    const url_comprovante_pdf = req.file ? `/uploads/${req.file.filename}` : null;
-
-    const query = `
-        UPDATE boletos 
-        SET status_pagamento = 'Pago', data_pagamento = ?, url_comprovante_pdf = COALESCE(?, url_comprovante_pdf)
-        WHERE id = ?
-    `;
-
-    db.query(query, [data_pagamento || new Date().toISOString().split('T')[0], url_comprovante_pdf, id], (err) => {
-        if (err) return res.status(500).json({ error: err.message });
-        res.json({ message: "Baixa de boleto processada com sucesso! 💰✅" });
-    });
-});
-
-app.delete('/api/notas-fiscais/:id', permitirApenas(['admin', 'coordenador']), (req, res) => {
-    const { id } = req.params;
-    db.query(`DELETE FROM notas_fiscais WHERE id = ?`, [id], (err) => {
-        if (err) return res.status(500).json({ error: err.message });
-        res.json({ message: "Nota Fiscal e seus boletos associados foram deletados!" });
-    });
-});
-
-// ✏️ ATUALIZAR DADOS E VÍNCULOS DE NOTA FISCAL EXISTENTE (PÓS-LANÇAMENTO)
-app.put('/api/notas-fiscais/:id', permitirApenas(['admin', 'coordenador']), (req, res) => {
-    const { id } = req.params;
-    const { 
-        numero_nf, serie, chave_acesso, fornecedor_id, 
-        data_emissao, data_recebimento, valor_total, descricao, 
-        status, // 👈 Recebe o status do modal de edição
-        solicitacao_compra_id, chamado_id 
-    } = req.body;
-
-    const v_fornecedor = fornecedor_id ? Number(fornecedor_id) : null;
-    const v_valor = valor_total !== undefined && valor_total !== null && valor_total !== '' ? Number(valor_total) : 0.00;
-    const v_status = status || 'Pendente';
-    const v_solicitacao = solicitacao_compra_id && solicitacao_compra_id !== "" && solicitacao_compra_id !== "null" ? Number(solicitacao_compra_id) : null;
-    const v_chamado = chamado_id && chamado_id !== "" && chamado_id !== "null" ? Number(chamado_id) : null;
-
-    db.beginTransaction((err, conn) => {
-        if (err) return res.status(500).json({ error: err.message });
-
-        // 1. Atualiza os campos cadastrais da tabela notas_fiscais
-        const queryUpdate = `
-            UPDATE notas_fiscais 
-            SET numero_nf = ?, 
-                serie = ?, 
-                chave_acesso = ?, 
-                fornecedor_id = ?, 
-                data_emissao = ?, 
-                data_recebimento = ?, 
-                valor_total = ?, 
-                status = ?,
-                descricao = ?
-            WHERE id = ?
-        `;
-        const valuesUpdate = [
-            numero_nf,
-            serie || null,
-            chave_acesso || null,
-            v_fornecedor,
-            data_emissao,
-            data_recebimento || null,
-            v_valor,
-            v_status,
-            descricao || null,
-            id
-        ];
-
-        conn.query(queryUpdate, valuesUpdate, (errUp) => {
-            if (errUp) {
-                return conn.rollback(() => {
-                    conn.release();
-                    console.error("❌ Erro ao atualizar nota fiscal:", errUp.message);
-                    res.status(500).json({ error: errUp.message });
-                });
-            }
-
-            // 2. Trata desvinculação de solicitação de compra antiga
-            const queryLimpaSolicitacao = `UPDATE solicitacoes_compra SET nota_fiscal_id = NULL WHERE nota_fiscal_id = ?`;
-            conn.query(queryLimpaSolicitacao, [id], (errLimpa) => {
-                if (errLimpa) {
-                    return conn.rollback(() => { conn.release(); res.status(500).json({ error: errLimpa.message }); });
-                }
-
-                // 3. Associa nova solicitação de compra (se houver)
-                const associarSolicitacao = (proximoPasso) => {
-                    if (v_solicitacao) {
-                        const queryAssocia = `UPDATE solicitacoes_compra SET nota_fiscal_id = ?, status = 'Entregue' WHERE id = ?`;
-                        conn.query(queryAssocia, [id, v_solicitacao], (errAssoc) => {
-                            if (errAssoc) console.error("⚠️ Alerta ao reassociar compra:", errAssoc.message);
-                            proximoPasso();
-                        });
-                    } else {
-                        proximoPasso();
-                    }
-                };
-
-                // 4. Se houver vínculo com chamado/OS, registra histórico na OS
-                associarSolicitacao(() => {
-                    if (v_chamado) {
-                        const msgLog = `[🧾 VÍNCULO FISCAL ATUALIZADO] Nota Fiscal #${numero_nf} vinculada a esta OS. Status: ${v_status} | Valor: R$ ${v_valor.toFixed(2)}.`;
-                        const qHist = `
-                            INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro)
-                            VALUES (?, 'Sistema / Faturamento', ?, 'Em Atendimento', NOW())
-                        `;
-                        conn.query(qHist, [v_chamado, msgLog], (errHist) => {
-                            if (errHist) console.error("⚠️ Alerta ao gerar log na OS:", errHist.message);
-
-                            conn.commit((errCommit) => {
-                                if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
-                                conn.release();
-                                res.json({ message: "Nota Fiscal e vínculos atualizados com sucesso! 📝✅" });
-                            });
-                        });
-                    } else {
-                        conn.commit((errCommit) => {
-                            if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
-                            conn.release();
-                            res.json({ message: "Nota Fiscal e vínculos atualizados com sucesso! 📝✅" });
-                        });
-                    }
-                });
-            });
-        });
     });
 });
 
@@ -9270,21 +9296,19 @@ app.post('/api/push/modo-folga', (req, res) => {
 });
 
 // =========================================================================
-// FECHAMENTO DE LOTE DE COMPRAS NO CARTÃO & PROJEÇÃO DE PARCELAS
+// FECHAMENTO DE LOTE DE COMPRAS NO CARTÃO, PARCELAMENTO POR ITEM & LIQUIDAÇÃO
 // =========================================================================
 
 function calcularVencimentoParcelaCartao(dataCompraStr, diaFechamento, diaVencimento, indiceParcelaZeroBased) {
     const [anoStr, mesStr, diaStr] = dataCompraStr.split('-');
     const ano = Number(anoStr);
-    const mes = Number(mesStr) - 1; // 0-11
+    const mes = Number(mesStr) - 1;
     const dia = Number(diaStr);
 
     const dFech = Number(diaFechamento) || 10;
     const dVenc = Number(diaVencimento) || 17;
 
-    // Se comprou no dia do fechamento ou depois, já vai para o ciclo seguinte (+1 mês)
     let deslocamentoMes = dia >= dFech ? 1 : 0;
-    // Se o dia de vencimento é menor que o fechamento (ex: fecha 25, vence 05), vence no mês seguinte ao fechamento
     if (dVenc < dFech) {
         deslocamentoMes += 1;
     }
@@ -9299,22 +9323,21 @@ function calcularVencimentoParcelaCartao(dataCompraStr, diaFechamento, diaVencim
     return `${y}-${m}-${d}`;
 }
 
-// 1. Fechar Lote de Solicitações Compradas no Cartão
+// 1. Fechar Lote de Solicitações Compradas no Cartão (Fornecedor Cadastrado + Parcelas por OC)
 app.post('/api/solicitacoes-compra/fechar-lote', permitirApenas(['admin', 'coordenador', 'tecnico']), (req, res) => {
     const {
         forma_pagamento_id,
+        fornecedor_id, // ID cadastrado na tabela fornecedores (opcional se cada OC já tiver o seu)
         data_compra,
-        parcelas,
-        fornecedor_lote,
         observacao_lote,
-        itens_lote // [{ solicitacao_id, valor_real }]
+        itens_lote // [{ solicitacao_id, valor_real, parcelas }]
     } = req.body;
 
     if (!forma_pagamento_id || !data_compra || !Array.isArray(itens_lote) || itens_lote.length === 0) {
-        return res.status(400).json({ error: 'Selecione o cartão/meio de pagamento, a data da compra e ao menos 1 solicitação.' });
+        return res.status(400).json({ error: 'Selecione o cartão, a data da compra e ao menos 1 solicitação.' });
     }
 
-    const totalParcelas = Math.max(1, Number(parcelas) || 1);
+    const v_fornecedor_lote = fornecedor_id && fornecedor_id !== '' ? Number(fornecedor_id) : null;
     const loteCodigo = `LOTE-${data_compra.replace(/-/g, '')}-${Date.now().toString().slice(-4)}`;
 
     db.beginTransaction((err, conn) => {
@@ -9330,7 +9353,8 @@ app.post('/api/solicitacoes-compra/fechar-lote', permitirApenas(['admin', 'coord
 
             const sqlBuscaSc = `
                 SELECT sc.*, 
-                       COALESCE(f.nome_fantasia, 'Compra Cartão') AS fornecedor_nome,
+                       COALESCE(f_lote.nome_fantasia, f.nome_fantasia, 'Fornecedor não vinculado') AS fornecedor_nome_final,
+                       COALESCE(?, sc.fornecedor_id) AS fornecedor_id_final,
                        COALESCE(e_sc.nome, e_ch.nome) AS ativo_nome,
                        COALESCE(e_sc.patrimonio, e_ch.patrimonio) AS ativo_patrimonio,
                        CONCAT_WS(' > ', sav.nome, sp.nome, s.nome) AS setor_completo,
@@ -9340,6 +9364,7 @@ app.post('/api/solicitacoes-compra/fechar-lote', permitirApenas(['admin', 'coord
                         FROM solicitacoes_compra_itens sci WHERE sci.solicitacao_id = sc.id) AS valor_estimado_total
                 FROM solicitacoes_compra sc
                 LEFT JOIN fornecedores f ON sc.fornecedor_id = f.id
+                LEFT JOIN fornecedores f_lote ON f_lote.id = ?
                 LEFT JOIN chamados c ON sc.chamado_id = c.id
                 LEFT JOIN equipamentos e_sc ON sc.equipamento_id = e_sc.id
                 LEFT JOIN equipamentos e_ch ON c.equipamento_id = e_ch.id
@@ -9349,7 +9374,7 @@ app.post('/api/solicitacoes-compra/fechar-lote', permitirApenas(['admin', 'coord
                 WHERE sc.id IN (?)
             `;
 
-            conn.query(sqlBuscaSc, [ids], (errSc, rowsSc) => {
+            conn.query(sqlBuscaSc, [v_fornecedor_lote, v_fornecedor_lote, ids], (errSc, rowsSc) => {
                 if (errSc || !rowsSc || rowsSc.length === 0) {
                     return conn.rollback(() => { conn.release(); res.status(400).json({ error: 'Solicitações selecionadas não encontradas.' }); });
                 }
@@ -9361,23 +9386,20 @@ app.post('/api/solicitacoes-compra/fechar-lote', permitirApenas(['admin', 'coord
                         ? Number(itemInformado.valor_real)
                         : (Number(sc.valor_real) || Number(sc.valor_estimado_total) || 0);
 
-                    const fornecedorTexto = (fornecedor_lote && fornecedor_lote.trim())
-                        ? fornecedor_lote.trim()
-                        : sc.fornecedor_nome;
+                    const parcelasItem = Math.max(1, Number(itemInformado?.parcelas) || 1);
+                    const statusPagtoInicial = parcelasItem > 1 ? 'Parcelado' : 'Em Aberto';
 
                     const localSetor = sc.setor_completo || (sc.finalidade === 'Estoque' ? 'Almoxarifado / Reposição de Estoque' : 'Hospital Domingos Lourenço');
                     const infoAtivo = sc.ativo_nome
                         ? ` [Ativo: ${sc.ativo_nome}${sc.ativo_patrimonio ? ` • PAT ${sc.ativo_patrimonio}` : ''}]`
                         : '';
                     const destinoTexto = `${localSetor}${infoAtivo}`;
-
                     const resumoTexto = sc.resumo_itens || sc.motivo || `OC #${sc.id}`;
 
-                    // Gera as N parcelas desta OC com vencimento calculado pelo ciclo do cartão
-                    const valorBaseParcela = Math.floor((valorFinalSc / totalParcelas) * 100) / 100;
-                    const diferencaCentavos = Number((valorFinalSc - valorBaseParcela * totalParcelas).toFixed(2));
+                    const valorBaseParcela = Math.floor((valorFinalSc / parcelasItem) * 100) / 100;
+                    const diferencaCentavos = Number((valorFinalSc - valorBaseParcela * parcelasItem).toFixed(2));
 
-                    for (let p = 0; p < totalParcelas; p++) {
+                    for (let p = 0; p < parcelasItem; p++) {
                         const vParc = p === 0 ? Number((valorBaseParcela + diferencaCentavos).toFixed(2)) : valorBaseParcela;
                         const vencimento = calcularVencimentoParcelaCartao(
                             data_compra,
@@ -9390,12 +9412,13 @@ app.post('/api/solicitacoes-compra/fechar-lote', permitirApenas(['admin', 'coord
                             loteCodigo,
                             sc.id,
                             Number(forma_pagamento_id),
-                            fornecedorTexto,
+                            sc.fornecedor_id_final || null,
+                            sc.fornecedor_nome_final,
                             destinoTexto,
                             `OC #${sc.id}: ${resumoTexto.slice(0, 180)}`,
                             data_compra,
                             p + 1,
-                            totalParcelas,
+                            parcelasItem,
                             vParc,
                             vencimento,
                             'Aberta'
@@ -9405,28 +9428,32 @@ app.post('/api/solicitacoes-compra/fechar-lote', permitirApenas(['admin', 'coord
                     const sqlUp = `
                         UPDATE solicitacoes_compra
                         SET status = 'Comprado',
+                            fornecedor_id = COALESCE(?, fornecedor_id),
                             valor_real = ?,
                             forma_pagamento_id = ?,
                             parcelas = ?,
                             lote_compra_codigo = ?,
                             data_compra = ?,
+                            status_pagamento_compra = ?,
                             observacao_financeiro = COALESCE(NULLIF(?, ''), observacao_financeiro)
                         WHERE id = ?
                     `;
 
                     conn.query(sqlUp, [
+                        v_fornecedor_lote,
                         valorFinalSc,
                         Number(forma_pagamento_id),
-                        totalParcelas,
+                        parcelasItem,
                         loteCodigo,
                         data_compra,
+                        statusPagtoInicial,
                         observacao_lote || '',
                         sc.id
                     ], (errUp) => {
                         if (errUp) return reject(errUp);
 
                         if (sc.chamado_id) {
-                            const msgOs = `💳 [COMPRA EFETUADA EM LOTE] OC #${sc.id} fechada no ${cartao.nome} (${totalParcelas}x) — Lote ${loteCodigo}.`;
+                            const msgOs = `💳 [COMPRA EFETUADA EM LOTE] OC #${sc.id} (${sc.fornecedor_nome_final}) fechada no ${cartao.nome} em ${parcelasItem}x — Lote ${loteCodigo}.`;
                             conn.query(
                                 `INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro) VALUES (?, 'Compras / Financeiro', ?, 'Em Atendimento', NOW())`,
                                 [sc.chamado_id, msgOs],
@@ -9442,7 +9469,7 @@ app.post('/api/solicitacoes-compra/fechar-lote', permitirApenas(['admin', 'coord
                     .then(() => {
                         const sqlInsParcelas = `
                             INSERT INTO cartao_parcelas
-                            (lote_compra_codigo, solicitacao_compra_id, forma_pagamento_id, fornecedor_nome, setor_destino, descricao_resumo, data_compra, numero_parcela, total_parcelas, valor_parcela, data_vencimento, status_fatura)
+                            (lote_compra_codigo, solicitacao_compra_id, forma_pagamento_id, fornecedor_id, fornecedor_nome, setor_destino, descricao_resumo, data_compra, numero_parcela, total_parcelas, valor_parcela, data_vencimento, status_fatura)
                             VALUES ?
                         `;
                         conn.query(sqlInsParcelas, [parcelasParaInserir], (errParc) => {
@@ -9456,7 +9483,7 @@ app.post('/api/solicitacoes-compra/fechar-lote', permitirApenas(['admin', 'coord
                                 res.status(201).json({
                                     success: true,
                                     lote_codigo: loteCodigo,
-                                    message: `Lote ${loteCodigo} fechado com ${rowsSc.length} solicitação(ões) em ${totalParcelas}x! 💳✅`
+                                    message: `Lote ${loteCodigo} fechado com ${rowsSc.length} solicitação(ões)! 💳✅`
                                 });
                             });
                         });
@@ -9488,6 +9515,7 @@ app.get('/api/fiscal/lotes-cartao', permitirApenas(['admin', 'coordenador']), (r
     const sql = `
         SELECT 
             cp.*,
+            COALESCE(f.nome_fantasia, cp.fornecedor_nome, 'Fornecedor não vinculado') AS fornecedor_nome_resolvido,
             COALESCE(
                 NULLIF(CONCAT_WS(' > ', sav.nome, sp.nome, s.nome), ''),
                 cp.setor_destino,
@@ -9501,10 +9529,17 @@ app.get('/api/fiscal/lotes-cartao', permitirApenas(['admin', 'coordenador']), (r
             fp.dia_vencimento,
             sc.chamado_id,
             sc.finalidade,
+            sc.parcelas AS sc_parcelas,
+            sc.status_pagamento_compra,
+            sc.data_liquidacao,
+            sc.nota_fiscal_numero,
             sc.motivo AS sc_motivo,
-            sc.valor_real AS sc_valor_total
+            sc.valor_real AS sc_valor_total,
+            (SELECT COUNT(*) FROM cartao_parcelas cp2 WHERE cp2.solicitacao_compra_id = cp.solicitacao_compra_id AND cp2.status_fatura = 'Paga') AS parcelas_pagas_sc,
+            (SELECT COUNT(*) FROM cartao_parcelas cp3 WHERE cp3.solicitacao_compra_id = cp.solicitacao_compra_id) AS parcelas_totais_sc
         FROM cartao_parcelas cp
         JOIN formas_pagamento fp ON cp.forma_pagamento_id = fp.id
+        LEFT JOIN fornecedores f ON cp.fornecedor_id = f.id
         LEFT JOIN solicitacoes_compra sc ON cp.solicitacao_compra_id = sc.id
         LEFT JOIN chamados c ON sc.chamado_id = c.id
         LEFT JOIN equipamentos e_sc ON sc.equipamento_id = e_sc.id
@@ -9521,5 +9556,76 @@ app.get('/api/fiscal/lotes-cartao', permitirApenas(['admin', 'coordenador']), (r
         res.json(rows || []);
     });
 });
+
+// 3. Liquidar / Estornar Parcela ou Solicitação Inteira dentro do Lote
+app.patch('/api/fiscal/lotes-cartao/liquidar', permitirApenas(['admin', 'coordenador']), (req, res) => {
+    const {
+        tipo_acao, // 'parcela' | 'solicitacao' | 'lote'
+        id_alvo,   // id da parcela, id da solicitacao_compra ou lote_compra_codigo
+        novo_status // 'Paga' | 'Aberta'
+    } = req.body;
+
+    if (!tipo_acao || !id_alvo || !['Paga', 'Aberta'].includes(novo_status)) {
+        return res.status(400).json({ error: 'Parâmetros inválidos para liquidação.' });
+    }
+
+    const dataPagto = novo_status === 'Paga' ? new Date().toISOString().split('T')[0] : null;
+
+    db.beginTransaction((err, conn) => {
+        if (err) return res.status(500).json({ error: err.message });
+
+        let sqlUpdateParcelas = '';
+        let paramsUpdate = [novo_status, dataPagto, id_alvo];
+
+        if (tipo_acao === 'parcela') {
+            sqlUpdateParcelas = `UPDATE cartao_parcelas SET status_fatura = ?, data_pagamento = ? WHERE id = ?`;
+        } else if (tipo_acao === 'solicitacao') {
+            sqlUpdateParcelas = `UPDATE cartao_parcelas SET status_fatura = ?, data_pagamento = ? WHERE solicitacao_compra_id = ?`;
+        } else {
+            sqlUpdateParcelas = `UPDATE cartao_parcelas SET status_fatura = ?, data_pagamento = ? WHERE lote_compra_codigo = ?`;
+        }
+
+        conn.query(sqlUpdateParcelas, paramsUpdate, (errUp) => {
+            if (errUp) {
+                return conn.rollback(() => { conn.release(); res.status(500).json({ error: errUp.message }); });
+            }
+
+            // Recalcula automaticamente status_pagamento_compra ('Liquidado' | 'Parcelado' | 'Em Aberto') nas OCs afetadas
+            const sqlSyncSc = `
+                UPDATE solicitacoes_compra sc
+                SET 
+                    sc.status_pagamento_compra = CASE
+                        WHEN (SELECT COUNT(*) FROM cartao_parcelas cp WHERE cp.solicitacao_compra_id = sc.id AND cp.status_fatura != 'Paga') = 0 THEN 'Liquidado'
+                        WHEN sc.parcelas > 1 THEN 'Parcelado'
+                        ELSE 'Em Aberto'
+                    END,
+                    sc.data_liquidacao = CASE
+                        WHEN (SELECT COUNT(*) FROM cartao_parcelas cp WHERE cp.solicitacao_compra_id = sc.id AND cp.status_fatura != 'Paga') = 0 THEN CURDATE()
+                        ELSE NULL
+                    END
+                WHERE sc.id IN (
+                    SELECT DISTINCT solicitacao_compra_id FROM cartao_parcelas
+                    WHERE ${tipo_acao === 'parcela' ? 'id = ?' : tipo_acao === 'solicitacao' ? 'solicitacao_compra_id = ?' : 'lote_compra_codigo = ?'}
+                )
+            `;
+
+            conn.query(sqlSyncSc, [id_alvo], (errSync) => {
+                if (errSync) {
+                    return conn.rollback(() => { conn.release(); res.status(500).json({ error: errSync.message }); });
+                }
+
+                conn.commit((errCommit) => {
+                    if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json({ error: errCommit.message }); });
+                    conn.release();
+                    res.json({
+                        success: true,
+                        message: novo_status === 'Paga' ? 'Liquidação registrada com sucesso! ✅' : 'Baixa estornada para Em Aberto.'
+                    });
+                });
+            });
+        });
+    });
+});
+
 const PORT = 3000;
 app.listen(PORT, () => console.log(`🚀 SEC-H rodando na porta ${PORT}`));
