@@ -146,6 +146,12 @@ export default function NotasFiscais() {
   const [filtroLoteCodigo, setFiltroLoteCodigo] = useState('todos');
   const [liquidandoAlvo, setLiquidandoAlvo] = useState(null);
 
+  // Modal Conciliação de Cartão (Trava 3: Comprovante, Encargos/IOF e Observação)
+  const [modalConciliarCartao, setModalConciliarCartao] = useState(null);
+  const [encargosFatura, setEncargosFatura] = useState('');
+  const [obsConciliacaoFatura, setObsConciliacaoFatura] = useState('');
+  const [comprovanteFaturaPdf, setComprovanteFaturaPdf] = useState(null);
+
   // =========================================================================
   // ESTADOS ABA 3: CADASTRO DE MEIOS DE PAGAMENTO / CARTÕES
   // =========================================================================
@@ -172,6 +178,15 @@ export default function NotasFiscais() {
       return '';
     }
   };
+
+  const notaAtualEhCartao = useMemo(() => {
+    if (novaNota.lote_compra_codigo || novaNota.status === 'Cobertura Cartão') return true;
+    const fpSel = formasPagamento.find(f => String(f.id) === String(novaNota.forma_pagamento_id));
+    if (fpSel?.tipo === 'Cartão de Crédito') return true;
+    return solicitacoesCompra.some(
+      s => solicitacoesSelecionadasIds.includes(Number(s.id)) && Boolean(s.lote_compra_codigo)
+    );
+  }, [novaNota.lote_compra_codigo, novaNota.status, novaNota.forma_pagamento_id, formasPagamento, solicitacoesCompra, solicitacoesSelecionadasIds]);
 
   const carregarDados = async () => {
     setLoading(true);
@@ -299,18 +314,36 @@ export default function NotasFiscais() {
     }
   };
 
-  const handleLiquidarCartao = async (tipoAcao, idAlvo, novoStatus) => {
+  const abrirModalConciliarCartao = (tipoAcao, idAlvo, titulo) => {
+    setEncargosFatura('');
+    setObsConciliacaoFatura('');
+    setComprovanteFaturaPdf(null);
+    setModalConciliarCartao({ tipoAcao, idAlvo, titulo });
+  };
+
+  const handleLiquidarCartao = async (tipoAcao, idAlvo, novoStatus, dadosExtras = null) => {
     setLiquidandoAlvo(`${tipoAcao}-${idAlvo}`);
     try {
+      const formData = new FormData();
+      formData.append('tipo_acao', tipoAcao);
+      formData.append('id_alvo', String(idAlvo));
+      formData.append('novo_status', novoStatus);
+
+      if (dadosExtras) {
+        if (dadosExtras.encargos !== '') formData.append('encargos_ajuste', dadosExtras.encargos);
+        if (dadosExtras.observacao) formData.append('observacao_conciliacao', dadosExtras.observacao);
+        if (dadosExtras.arquivo) formData.append('comprovante_fatura', dadosExtras.arquivo);
+      }
+
       const res = await fetch(`${API_URL}/fiscal/lotes-cartao/liquidar`, {
         method: 'PATCH',
         headers: {
-          'Content-Type': 'application/json',
           'x-usuario-nivel': obterNivelUsuario()
         },
-        body: JSON.stringify({ tipo_acao: tipoAcao, id_alvo: idAlvo, novo_status: novoStatus })
+        body: formData
       });
       if (res.ok) {
+        setModalConciliarCartao(null);
         await Promise.all([carregarLotesCartao(), carregarDados()]);
       } else {
         const err = await res.json();
@@ -382,7 +415,6 @@ export default function NotasFiscais() {
         }));
         setItensNovosNota(mapeados);
       } else {
-        // Fallback caso a OC não tenha linhas em solicitacoes_compra_itens
         const fallbackItens = ocsBaseLista.map(oc => ({
           item_id: null,
           nome: oc.motivo ? `Ref. OC #${oc.id} — ${oc.motivo.slice(0, 90)}` : `Item da OC #${oc.id}`,
@@ -408,6 +440,11 @@ export default function NotasFiscais() {
       const ossUnicas = Array.from(new Set(ocsBaseLista.map(o => o.chamado_id).filter(Boolean)));
       const setoresUnicos = Array.from(new Set(ocsBaseLista.map(o => o.setor_id).filter(Boolean)));
       const equipsUnicos = Array.from(new Set(ocsBaseLista.map(o => o.equipamento_id).filter(Boolean)));
+      const possuiLoteCartao = ocsBaseLista.some(o => Boolean(o.lote_compra_codigo));
+
+      if (possuiLoteCartao) {
+        setBoletosNovosNota([]);
+      }
 
       setNovaNota(prev => ({
         ...prev,
@@ -420,6 +457,7 @@ export default function NotasFiscais() {
         forma_pagamento_id: primeiraOc.forma_pagamento_id ? String(primeiraOc.forma_pagamento_id) : prev.forma_pagamento_id,
         parcelas: primeiraOc.parcelas || prev.parcelas,
         valor_total: somaEstimada > 0 ? somaEstimada.toFixed(2) : prev.valor_total,
+        status: possuiLoteCartao ? 'Cobertura Cartão' : prev.status,
         descricao:
           prev.descricao ||
           `Ref. ${ocsBaseLista.map(o => `OC #${o.id}${o.chamado_id ? ` (OS #${o.chamado_id})` : ''}`).join(', ')}`
@@ -449,12 +487,12 @@ export default function NotasFiscais() {
     const ocsDoLote = solicitacoesCompra.filter(s => s.lote_compra_codigo === loteCod);
     const idsDoLote = ocsDoLote.map(s => Number(s.id));
     setSolicitacoesSelecionadasIds(idsDoLote);
-    setNovaNota(prev => ({ ...prev, lote_compra_codigo: loteCod }));
+    setBoletosNovosNota([]);
+    setNovaNota(prev => ({ ...prev, lote_compra_codigo: loteCod, status: 'Cobertura Cartão' }));
     await importarItensDeSolicitacoes(idsDoLote, ocsDoLote);
   };
 
-  // Mantido para compatibilidade no modal de edição
-  const handleSelecionarOrdemCompra = (ocId, modo = 'editar') => {
+  const handleSelecionarOrdemCompra = (ocId) => {
     if (!ocId) {
       setNotaEdicao(prev => ({ ...prev, solicitacao_compra_id: '' }));
       return;
@@ -465,17 +503,19 @@ export default function NotasFiscais() {
     setNotaEdicao(prev => ({
       ...prev,
       solicitacao_compra_id: String(oc.id),
+      lote_compra_codigo: oc.lote_compra_codigo || prev.lote_compra_codigo,
       fornecedor_id: oc.fornecedor_id ? String(oc.fornecedor_id) : prev.fornecedor_id,
       chamado_id: oc.chamado_id ? String(oc.chamado_id) : prev.chamado_id,
       setor_id: oc.setor_id ? String(oc.setor_id) : prev.setor_id,
       equipamento_id: oc.equipamento_id ? String(oc.equipamento_id) : prev.equipamento_id,
       forma_pagamento_id: oc.forma_pagamento_id ? String(oc.forma_pagamento_id) : prev.forma_pagamento_id,
-      parcelas: oc.parcelas || prev.parcelas
+      parcelas: oc.parcelas || prev.parcelas,
+      status: oc.lote_compra_codigo ? 'Cobertura Cartão' : prev.status
     }));
   };
 
   // =========================================================================
-  // HANDLER: SELECIONAR ORÇAMENTO EXTERNO (PREENCHE PRESTADOR, OS, SETOR, ATIVO E CARTÃO)
+  // HANDLER: SELECIONAR ORÇAMENTO EXTERNO
   // =========================================================================
   const handleSelecionarOrcamentoExterno = (orcId, modo = 'novo') => {
     if (!orcId) {
@@ -657,23 +697,23 @@ export default function NotasFiscais() {
         const dupList = xmlDoc.querySelectorAll('cobr > dup');
         const boletosLidos = [];
 
-        dupList.forEach((dup, idx) => {
-          const nDup = dup.querySelector('nDup')?.textContent || `${idx + 1}/${dupList.length}`;
-          const dVenc = dup.querySelector('dVenc')?.textContent || '';
-          const vDup = dup.querySelector('vDup')?.textContent || '0';
+        if (!notaAtualEhCartao) {
+          dupList.forEach((dup, idx) => {
+            const nDup = dup.querySelector('nDup')?.textContent || `${idx + 1}/${dupList.length}`;
+            const dVenc = dup.querySelector('dVenc')?.textContent || '';
+            const vDup = dup.querySelector('vDup')?.textContent || '0';
 
-          boletosLidos.push({
-            parcela: nDup,
-            data_vencimento: dVenc,
-            valor_boleto: Number(vDup).toFixed(2),
-            codigo_barras: '',
-            linha_digitavel: ''
+            boletosLidos.push({
+              parcela: nDup,
+              data_vencimento: dVenc,
+              valor_boleto: Number(vDup).toFixed(2),
+              codigo_barras: '',
+              linha_digitavel: ''
+            });
           });
-        });
-
-        if (boletosLidos.length > 0) {
-          setBoletosNovosNota(boletosLidos);
         }
+
+        setBoletosNovosNota(boletosLidos);
 
         setNovaNota(prev => ({
           ...prev,
@@ -688,7 +728,7 @@ export default function NotasFiscais() {
         }));
 
         alert(
-          `✅ XML processado com sucesso!\n• NF nº: ${nNF}\n• Emitente: ${emitNome}\n• Itens mapeados: ${itensLidos.length}\n• Parcelas identificadas: ${boletosLidos.length}`
+          `✅ XML processado com sucesso!\n• NF nº: ${nNF}\n• Emitente: ${emitNome}\n• Itens mapeados: ${itensLidos.length}\n• Parcelas identificadas: ${boletosLidos.length}${notaAtualEhCartao ? ' (ignoradas pois já está vinculada a Cartão)' : ''}`
         );
       } catch (err) {
         console.error('Erro ao processar XML:', err);
@@ -881,7 +921,7 @@ export default function NotasFiscais() {
       formData.append('itens', JSON.stringify(itensNovosNota));
     }
 
-    if (boletosNovosNota.length > 0) {
+    if (boletosNovosNota.length > 0 && !notaAtualEhCartao) {
       formData.append('boletos', JSON.stringify(boletosNovosNota));
     }
 
@@ -927,12 +967,15 @@ export default function NotasFiscais() {
         headers: { 'x-usuario-nivel': obterNivelUsuario() },
         body: formData
       });
+      const data = await res.json();
       if (res.ok) {
-        alert('Boleto anexado!');
+        alert(data.message || 'Boleto anexado!');
         setNovoBoleto({ parcela: '1/1', codigo_barras: '', linha_digitavel: '', valor_boleto: '', data_vencimento: '', forma_pagamento_id: '' });
         setArquivoBoleto(null);
         verBoletos(notaSelecionada);
         carregarDados();
+      } else {
+        alert(data.error || 'Não foi possível incluir o boleto.');
       }
     } catch {
       alert('Erro ao anexar boleto.');
@@ -951,11 +994,17 @@ export default function NotasFiscais() {
         headers: { 'x-usuario-nivel': obterNivelUsuario() },
         body: formData
       });
+      const data = await res.json();
       if (res.ok) {
-        alert('Parcela quitada com sucesso!');
+        alert(data.message || 'Parcela quitada com sucesso!');
         setComprovanteBoleto(null);
+        if (data.nota_quitada) {
+          setNotaSelecionada(prev => (prev ? { ...prev, status: 'Paga' } : prev));
+        }
         verBoletos(notaSelecionada);
         carregarDados();
+      } else {
+        alert(data.error || 'Erro ao dar baixa no pagamento.');
       }
     } catch {
       alert('Erro ao dar baixa no pagamento.');
@@ -1175,7 +1224,7 @@ export default function NotasFiscais() {
   }, [lotesCartao, filtroLoteCodigo]);
 
   const totalParcelasCartaoPeriodo = useMemo(() => {
-    return parcelasFiltradasLote.reduce((acc, p) => acc + Number(p.valor_parcela || 0), 0);
+    return parcelasFiltradasLote.reduce((acc, p) => acc + Number(p.valor_parcela || 0) + Number(p.encargos_ajuste || 0), 0);
   }, [parcelasFiltradasLote]);
 
   const codigosLotesDisponiveis = useMemo(() => {
@@ -1183,6 +1232,13 @@ export default function NotasFiscais() {
   }, [lotesCartao]);
 
   const renderizarBadgeConciliacao = (nota) => {
+    if (nota.status === 'Cobertura Cartão' || nota.lote_compra_codigo || nota.forma_pagamento_tipo === 'Cartão de Crédito') {
+      return (
+        <span className="px-2 py-0.5 bg-indigo-100 text-indigo-800 rounded-md text-[9px] font-black uppercase tracking-wider flex items-center gap-1 border border-indigo-200 w-fit">
+          💳 Pago via Fatura Cartão
+        </span>
+      );
+    }
     if (Number(nota.total_boletos) === 0) {
       return (
         <span className="px-2 py-0.5 bg-slate-100 text-slate-500 rounded-md text-[9px] font-black uppercase tracking-wider flex items-center gap-1 w-fit">
@@ -1384,7 +1440,7 @@ export default function NotasFiscais() {
             >
               <div className="flex justify-between items-start">
                 <span className={`text-[10px] font-black uppercase tracking-widest ${statusFiltro === 'sem_boletos' ? 'text-indigo-100' : 'text-slate-400'}`}>
-                  Sem Duplicata / À Vista
+                  Sem Duplicata / Cartão
                 </span>
                 <span className="text-base">📄</span>
               </div>
@@ -1550,6 +1606,11 @@ export default function NotasFiscais() {
                                   📑 {nota.codigo_orcamento}
                                 </span>
                               )}
+                              {nota.lote_compra_codigo && (
+                                <span className="px-2 py-0.5 bg-indigo-100 text-indigo-800 rounded-md text-[9px] font-mono font-black border border-indigo-200">
+                                  {nota.lote_compra_codigo}
+                                </span>
+                              )}
                             </div>
 
                             {nota.chave_acesso && (
@@ -1600,6 +1661,8 @@ export default function NotasFiscais() {
                               <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${
                                 nota.status === 'Paga'
                                   ? 'bg-emerald-100 text-emerald-800'
+                                  : nota.status === 'Cobertura Cartão'
+                                  ? 'bg-indigo-100 text-indigo-800'
                                   : nota.status === 'Cancelada'
                                   ? 'bg-rose-100 text-rose-800'
                                   : 'bg-amber-100 text-amber-800'
@@ -1718,7 +1781,7 @@ export default function NotasFiscais() {
                     : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                 }`}
               >
-                📄 Extrato Geral (Notas, OCs & Orçamentos)
+                📄 Extrato Geral (Boletos & Faturas por Vencimento)
               </button>
               <button
                 type="button"
@@ -1749,7 +1812,7 @@ export default function NotasFiscais() {
           <div className="bg-white p-5 rounded-3xl border border-slate-100 shadow-sm grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 items-end hide-print">
             <div>
               <label className="text-[10px] font-black text-slate-400 uppercase block mb-1">
-                {modoExtrato === 'lotes_cartao' ? 'Vencimento Inicial' : 'Período Inicial'}
+                Vencimento Inicial
               </label>
               <input
                 type="date"
@@ -1761,7 +1824,7 @@ export default function NotasFiscais() {
 
             <div>
               <label className="text-[10px] font-black text-slate-400 uppercase block mb-1">
-                {modoExtrato === 'lotes_cartao' ? 'Vencimento Final' : 'Período Final'}
+                Vencimento Final
               </label>
               <input
                 type="date"
@@ -1838,7 +1901,7 @@ export default function NotasFiscais() {
               <div className="bg-white p-6 rounded-3xl border border-slate-100 shadow-sm flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
                 <div>
                   <span className="text-[10px] font-black text-blue-600 uppercase tracking-widest block">
-                    Fechamento & Conciliação de Despesas
+                    Fechamento & Conciliação de Despesas (Sem Duplicidade)
                   </span>
                   <h2 className="text-lg font-black text-slate-900 uppercase mt-0.5">
                     {concFormaId === 'todos'
@@ -1846,8 +1909,8 @@ export default function NotasFiscais() {
                       : todasFormasPagamento.find(f => String(f.id) === String(concFormaId))?.nome || 'Meio Selecionado'}
                   </h2>
                   <p className="text-xs text-slate-500 font-bold">
-                    Período: {new Date(concDataInicio + 'T12:00:00').toLocaleDateString('pt-BR')} até{' '}
-                    {new Date(concDataFim + 'T12:00:00').toLocaleDateString('pt-BR')} ({extratoConciliacao.length} lançamento(s))
+                    Vencimentos de {new Date(concDataInicio + 'T12:00:00').toLocaleDateString('pt-BR')} até{' '}
+                    {new Date(concDataFim + 'T12:00:00').toLocaleDateString('pt-BR')} ({extratoConciliacao.length} título(s))
                   </p>
                 </div>
 
@@ -1864,17 +1927,17 @@ export default function NotasFiscais() {
                   <div className="p-10 text-center text-xs font-bold text-slate-400">Calculando extrato...</div>
                 ) : extratoConciliacao.length === 0 ? (
                   <div className="p-10 text-center text-xs font-bold text-slate-400 italic">
-                    Nenhuma compra ou nota fiscal registrada para este cartão/meio de pagamento no período selecionado.
+                    Nenhum boleto ou parcela de cartão registrado para este meio de pagamento no período selecionado.
                   </div>
                 ) : (
                   <table className="w-full text-left border-collapse text-xs">
                     <thead className="bg-slate-50 text-[10px] font-black text-slate-400 uppercase tracking-widest border-b">
                       <tr>
-                        <th className="p-4">Data</th>
+                        <th className="p-4">Vencimento</th>
                         <th className="p-4">Documento / Rastreio</th>
                         <th className="p-4">Meio de Pagamento</th>
                         <th className="p-4">Fornecedor / Destino (Setor & Ativo)</th>
-                        <th className="p-4 text-center">Parcelas</th>
+                        <th className="p-4 text-center">Parcela / Status</th>
                         <th className="p-4 text-right">Valor</th>
                       </tr>
                     </thead>
@@ -1882,11 +1945,11 @@ export default function NotasFiscais() {
                       {extratoConciliacao.map((item, idx) => (
                         <tr key={`${item.origem}-${item.registro_id}-${idx}`} className="hover:bg-slate-50/60">
                           <td className="p-4 font-mono font-bold text-slate-600">
-                            {item.data_evento ? new Date(item.data_evento).toLocaleDateString('pt-BR') : '---'}
+                            {item.data_evento ? new Date(item.data_evento).toLocaleDateString('pt-BR', { timeZone: 'UTC' }) : '---'}
                           </td>
                           <td className="p-4">
                             <span className="font-black text-slate-800 block">{item.documento}</span>
-                            <div className="flex gap-1 mt-0.5">
+                            <div className="flex gap-1 mt-0.5 flex-wrap">
                               {item.ordem_compra_id && (
                                 <span className="text-[9px] bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded font-black">
                                   OC #{item.ordem_compra_id}
@@ -1895,6 +1958,11 @@ export default function NotasFiscais() {
                               {item.chamado_id && (
                                 <span className="text-[9px] bg-blue-100 text-blue-800 px-1.5 py-0.5 rounded font-black">
                                   OS #{item.chamado_id}
+                                </span>
+                              )}
+                              {item.lote_compra_codigo && (
+                                <span className="text-[9px] bg-indigo-100 text-indigo-800 px-1.5 py-0.5 rounded font-mono font-black">
+                                  {item.lote_compra_codigo}
                                 </span>
                               )}
                             </div>
@@ -1911,7 +1979,14 @@ export default function NotasFiscais() {
                             </div>
                             {item.detalhes && <div className="text-[10px] text-slate-400 truncate max-w-xs">{item.detalhes}</div>}
                           </td>
-                          <td className="p-4 text-center font-bold text-slate-600">{item.parcelas || 1}x</td>
+                          <td className="p-4 text-center">
+                            <span className="font-bold text-slate-700 block">{item.parcela_texto || `${item.parcelas || 1}x`}</span>
+                            <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${
+                              item.status_titulo === 'Paga' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'
+                            }`}>
+                              {item.status_titulo || 'Aberta'}
+                            </span>
+                          </td>
                           <td className="p-4 text-right font-mono font-black text-slate-900">
                             R$ {Number(item.valor || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                           </td>
@@ -1933,7 +2008,7 @@ export default function NotasFiscais() {
               <div className="bg-white p-6 rounded-3xl border border-slate-100 shadow-sm flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
                 <div>
                   <span className="text-[10px] font-black text-indigo-700 uppercase tracking-widest block">
-                    Relatório Analítico de Faturas, Parcelamento & Liquidação
+                    Relatório Analítico de Faturas, Parcelamento & Conciliação Bancária
                   </span>
                   <h2 className="text-lg font-black text-slate-900 uppercase mt-0.5">
                     {concFormaId === 'todos'
@@ -1947,7 +2022,7 @@ export default function NotasFiscais() {
                 </div>
 
                 <div className="bg-indigo-50 border border-indigo-200 px-6 py-4 rounded-2xl text-right">
-                  <span className="text-[10px] font-black text-indigo-700 uppercase block">Total de Parcelas no Período</span>
+                  <span className="text-[10px] font-black text-indigo-700 uppercase block">Total de Parcelas + Encargos no Período</span>
                   <span className="text-2xl font-black font-mono text-indigo-800">
                     R$ {totalParcelasCartaoPeriodo.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </span>
@@ -1983,7 +2058,7 @@ export default function NotasFiscais() {
                                 💳 {lote.cartao_nome} {lote.ultimos_digitos ? `(Final ${lote.ultimos_digitos})` : ''}
                               </span>
                               <span className="text-[11px] text-slate-300 font-bold">
-                                • Compra em {lote.data_compra ? new Date(lote.data_compra).toLocaleDateString('pt-BR', { timeZone: 'UTC' }) : '---'}
+                                - Compra em {lote.data_compra ? new Date(lote.data_compra).toLocaleDateString('pt-BR', { timeZone: 'UTC' }) : '---'}
                               </span>
                             </div>
 
@@ -1991,10 +2066,10 @@ export default function NotasFiscais() {
                               <button
                                 type="button"
                                 disabled={liquidandoAlvo === `lote-${lote.lote_codigo}`}
-                                onClick={() => handleLiquidarCartao('lote', lote.lote_codigo, 'Paga')}
+                                onClick={() => abrirModalConciliarCartao('lote', lote.lote_codigo, `Lote Completo ${lote.lote_codigo}`)}
                                 className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[10px] font-black uppercase hide-print cursor-pointer"
                               >
-                                {liquidandoAlvo === `lote-${lote.lote_codigo}` ? '...' : '✅ Liquidar Lote Inteiro'}
+                                {liquidandoAlvo === `lote-${lote.lote_codigo}` ? '...' : '✅ Conciliar & Liquidar Lote'}
                               </button>
                               <div className="text-right">
                                 <span className="text-[10px] text-slate-400 uppercase font-bold mr-2">Total do Lote:</span>
@@ -2065,11 +2140,9 @@ export default function NotasFiscais() {
                                         type="button"
                                         disabled={liquidandoAlvo === `solicitacao-${c.solicitacao_compra_id}`}
                                         onClick={() =>
-                                          handleLiquidarCartao(
-                                            'solicitacao',
-                                            c.solicitacao_compra_id,
-                                            liquidada ? 'Aberta' : 'Paga'
-                                          )
+                                          liquidada
+                                            ? handleLiquidarCartao('solicitacao', c.solicitacao_compra_id, 'Aberta')
+                                            : abrirModalConciliarCartao('solicitacao', c.solicitacao_compra_id, `OC #${c.solicitacao_compra_id}`)
                                         }
                                         className={`px-2.5 py-1 rounded-lg text-[9px] font-black uppercase cursor-pointer ${
                                           liquidada
@@ -2104,17 +2177,20 @@ export default function NotasFiscais() {
                           <tr>
                             <th className="p-3.5">Vencimento Fatura</th>
                             <th className="p-3.5">Cartão</th>
-                            <th className="p-3.5">Lote / OC</th>
+                            <th className="p-3.5">Lote / OC & Conciliação</th>
                             <th className="p-3.5">Destino (Setor / Local do Ativo)</th>
                             <th className="p-3.5 text-center">Parcela</th>
                             <th className="p-3.5 text-center">Status</th>
-                            <th className="p-3.5 text-right">Valor Parcela</th>
+                            <th className="p-3.5 text-right">Valor + Encargos</th>
                             <th className="p-3.5 text-center hide-print">Quitar</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
                           {parcelasFiltradasLote.map(p => {
                             const paga = p.status_fatura === 'Paga';
+                            const encargos = Number(p.encargos_ajuste || 0);
+                            const valorFinalParcela = Number(p.valor_parcela || 0) + encargos;
+
                             return (
                               <tr key={p.id} className="hover:bg-slate-50/60">
                                 <td className="p-3.5 font-mono font-black text-slate-800">
@@ -2127,7 +2203,22 @@ export default function NotasFiscais() {
                                 </td>
                                 <td className="p-3.5">
                                   <span className="font-mono font-bold text-slate-700 block">{p.lote_compra_codigo}</span>
-                                  <span className="text-[10px] text-slate-500">{p.descricao_resumo}</span>
+                                  <span className="text-[10px] text-slate-500 block">{p.descricao_resumo}</span>
+                                  {p.observacao_conciliacao && (
+                                    <span className="text-[10px] text-emerald-700 font-bold block mt-0.5">
+                                      📝 {p.observacao_conciliacao}
+                                    </span>
+                                  )}
+                                  {p.url_comprovante_fatura && (
+                                    <a
+                                      href={`${API_URL.replace('/api', '')}${p.url_comprovante_fatura}`}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="inline-block mt-1 px-2 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded text-[9px] font-black uppercase"
+                                    >
+                                      📎 Ver Comprovante Fatura
+                                    </a>
+                                  )}
                                 </td>
                                 <td className="p-3.5 font-bold text-blue-700 text-[11px]">
                                   📍 {p.setor_destino_resolvido || p.setor_destino}
@@ -2143,13 +2234,22 @@ export default function NotasFiscais() {
                                   </span>
                                 </td>
                                 <td className="p-3.5 text-right font-mono font-black text-slate-900">
-                                  R$ {Number(p.valor_parcela || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                  R$ {valorFinalParcela.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                  {encargos !== 0 && (
+                                    <span className="block text-[9px] font-bold text-amber-700">
+                                      (Ajuste: {encargos > 0 ? `+R$ ${encargos.toFixed(2)}` : `-R$ ${Math.abs(encargos).toFixed(2)}`})
+                                    </span>
+                                  )}
                                 </td>
                                 <td className="p-3.5 text-center hide-print">
                                   <button
                                     type="button"
                                     disabled={liquidandoAlvo === `parcela-${p.id}`}
-                                    onClick={() => handleLiquidarCartao('parcela', p.id, paga ? 'Aberta' : 'Paga')}
+                                    onClick={() =>
+                                      paga
+                                        ? handleLiquidarCartao('parcela', p.id, 'Aberta')
+                                        : abrirModalConciliarCartao('parcela', p.id, `Parcela ${p.numero_parcela}/${p.total_parcelas} (${p.lote_compra_codigo})`)
+                                    }
                                     className={`px-2.5 py-1 rounded-lg text-[9px] font-black uppercase cursor-pointer ${
                                       paga
                                         ? 'bg-slate-100 hover:bg-amber-100 text-slate-600'
@@ -2256,7 +2356,7 @@ export default function NotasFiscais() {
                 </div>
               </div>
 
-              {(formFp.tipo === 'Cartão de Crédito') && (
+              {formFp.tipo === 'Cartão de Crédito' && (
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="text-[10px] font-black text-slate-400 uppercase block mb-1">Dia Fechamento</label>
@@ -2386,6 +2486,13 @@ export default function NotasFiscais() {
                 </label>
               </div>
 
+              {/* AVISO DE TRAVA ANTI-DUPLICIDADE QUANDO COBERTA POR CARTÃO */}
+              {notaAtualEhCartao && (
+                <div className="bg-indigo-50 border border-indigo-200 p-3.5 rounded-2xl text-xs font-bold text-indigo-900">
+                  💳 <strong>Modo Cobertura Fiscal de Cartão ativo:</strong> Esta NF será registrada sem gerar boletos para não duplicar a cobrança já lançada na fatura do cartão.
+                </div>
+              )}
+
               {/* BLOCO DE RASTREABILIDADE MÚLTIPLA (VÁRIAS OCs / LOTE / ORÇAMENTO / OS) */}
               <div className="bg-amber-50/60 p-4 rounded-2xl border border-amber-200 space-y-3">
                 <div className="flex flex-wrap justify-between items-center gap-2">
@@ -2438,6 +2545,11 @@ export default function NotasFiscais() {
                               {s.chamado_id && (
                                 <span className="px-1.5 py-0.5 bg-blue-100 text-blue-800 rounded text-[9px] font-black shrink-0">
                                   OS #{s.chamado_id}
+                                </span>
+                              )}
+                              {s.lote_compra_codigo && (
+                                <span className="px-1.5 py-0.5 bg-indigo-100 text-indigo-800 rounded text-[9px] font-mono font-black shrink-0">
+                                  {s.lote_compra_codigo}
                                 </span>
                               )}
                               <span className="font-bold text-slate-800 truncate">
@@ -2609,7 +2721,17 @@ export default function NotasFiscais() {
                     <select
                       className="flex-1 p-2.5 border-2 border-indigo-100 rounded-xl bg-indigo-50/40 font-bold text-xs text-slate-900"
                       value={novaNota.forma_pagamento_id}
-                      onChange={e => setNovaNota({ ...novaNota, forma_pagamento_id: e.target.value })}
+                      onChange={e => {
+                        const fpId = e.target.value;
+                        const fp = formasPagamento.find(x => String(x.id) === String(fpId));
+                        const ehCredito = fp?.tipo === 'Cartão de Crédito';
+                        if (ehCredito) setBoletosNovosNota([]);
+                        setNovaNota(prev => ({
+                          ...prev,
+                          forma_pagamento_id: fpId,
+                          status: ehCredito ? 'Cobertura Cartão' : (prev.status === 'Cobertura Cartão' ? 'Pendente' : prev.status)
+                        }));
+                      }}
                     >
                       <option value="">Selecione o Cartão, PIX, Dinheiro ou Boleto...</option>
                       {formasPagamento.map(fp => (
@@ -2645,11 +2767,13 @@ export default function NotasFiscais() {
                   <label className="text-[10px] font-black text-slate-400 uppercase block mb-1">Status Financeiro</label>
                   <select
                     className="w-full p-2.5 border-2 border-slate-100 rounded-xl font-bold text-xs bg-white text-slate-800"
-                    value={novaNota.status}
+                    value={notaAtualEhCartao ? 'Cobertura Cartão' : novaNota.status}
+                    disabled={notaAtualEhCartao}
                     onChange={e => setNovaNota({ ...novaNota, status: e.target.value })}
                   >
                     <option value="Pendente">⏳ Pendente</option>
                     <option value="Paga">✅ Paga / Liquidada</option>
+                    <option value="Cobertura Cartão">💳 Cobertura Cartão</option>
                     <option value="Cancelada">❌ Cancelada</option>
                   </select>
                 </div>
@@ -2688,12 +2812,14 @@ export default function NotasFiscais() {
                   </div>
                   <div>
                     <span className="text-[9px] font-black text-slate-400 uppercase block">Duplicatas XML</span>
-                    <span className="font-mono font-black text-emerald-600">R$ {totalBoletosModal.toFixed(2)}</span>
+                    <span className="font-mono font-black text-emerald-600">
+                      {notaAtualEhCartao ? 'Bloqueado (Cartão)' : `R$ ${totalBoletosModal.toFixed(2)}`}
+                    </span>
                   </div>
                 </div>
               )}
 
-              {/* BLOCO DE ITENS DA NOTA (IMPORTADOS DAS OCs OU ADICIONADOS MANUALMENTE) */}
+              {/* BLOCO DE ITENS DA NOTA */}
               <div className="border-t border-slate-100 pt-4 space-y-3">
                 <div className="flex flex-wrap justify-between items-center gap-2">
                   <h4 className="text-xs font-black text-slate-700 uppercase">
@@ -2843,7 +2969,7 @@ export default function NotasFiscais() {
                 )}
               </div>
 
-              {boletosNovosNota.length > 0 && (
+              {!notaAtualEhCartao && boletosNovosNota.length > 0 && (
                 <div className="border-t pt-4 space-y-2">
                   <h4 className="text-xs font-black text-slate-700 uppercase">🗓️ Parcelas do XML ({boletosNovosNota.length})</h4>
                   <div className="border rounded-2xl overflow-hidden">
@@ -2902,7 +3028,7 @@ export default function NotasFiscais() {
                   <select
                     className="w-full p-2.5 border rounded-xl bg-white font-bold text-xs"
                     value={notaEdicao.solicitacao_compra_id}
-                    onChange={e => handleSelecionarOrdemCompra(e.target.value, 'editar')}
+                    onChange={e => handleSelecionarOrdemCompra(e.target.value)}
                   >
                     <option value="">Sem vínculo com OC</option>
                     {solicitacoesCompra.map(s => (
@@ -3023,6 +3149,7 @@ export default function NotasFiscais() {
                     >
                       <option value="Pendente">⏳ Pendente</option>
                       <option value="Paga">✅ Paga</option>
+                      <option value="Cobertura Cartão">💳 Cobertura Cartão</option>
                       <option value="Cancelada">❌ Cancelada</option>
                     </select>
                   </div>
@@ -3064,7 +3191,7 @@ export default function NotasFiscais() {
       )}
 
       {/* ===================================================================== */}
-      {/* MODAL 3: GESTÃO DE BOLETOS                                            */}
+      {/* MODAL 3: GESTÃO DE BOLETOS (BLOQUEADO SE NF FOR COBERTURA CARTÃO)     */}
       {/* ===================================================================== */}
       {modalBoletosAberto && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center z-50 p-4">
@@ -3075,28 +3202,38 @@ export default function NotasFiscais() {
             </div>
 
             <div className="p-6 space-y-6 max-h-[78vh] overflow-y-auto">
-              <form onSubmit={handleAnexarBoleto} className="bg-slate-50 p-4 rounded-2xl border grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
-                <div>
-                  <label className="text-[9px] font-black text-slate-400 uppercase block mb-1">Parcela</label>
-                  <input type="text" className="w-full p-2 border rounded-xl text-xs font-bold bg-white" value={novoBoleto.parcela} onChange={e => setNovoBoleto({ ...novoBoleto, parcela: e.target.value })} />
+              {(notaSelecionada?.status === 'Cobertura Cartão' ||
+                Boolean(notaSelecionada?.lote_compra_codigo) ||
+                notaSelecionada?.forma_pagamento_tipo === 'Cartão de Crédito') ? (
+                <div className="bg-indigo-50 border border-indigo-200 p-4 rounded-2xl text-xs font-bold text-indigo-900">
+                  💳 Esta Nota Fiscal é documento de cobertura fiscal de compra feita no <strong>Cartão de Crédito</strong>
+                  {notaSelecionada?.lote_compra_codigo ? ` (${notaSelecionada.lote_compra_codigo})` : ''}.
+                  A cobrança é controlada na aba <strong>Extrato por Cartão / Pagto</strong>, sem geração de boletos para evitar duplicidade no caixa.
                 </div>
-                <div>
-                  <label className="text-[9px] font-black text-slate-400 uppercase block mb-1">Valor (R$) *</label>
-                  <input type="number" step="0.01" required className="w-full p-2 border rounded-xl text-xs font-bold bg-white" value={novoBoleto.valor_boleto} onChange={e => setNovoBoleto({ ...novoBoleto, valor_boleto: e.target.value })} />
-                </div>
-                <div>
-                  <label className="text-[9px] font-black text-slate-400 uppercase block mb-1">Vencimento *</label>
-                  <input type="date" required className="w-full p-2 border rounded-xl text-xs font-bold bg-white" value={novoBoleto.data_vencimento} onChange={e => setNovoBoleto({ ...novoBoleto, data_vencimento: e.target.value })} />
-                </div>
-                <button type="submit" className="py-2.5 bg-emerald-600 text-white font-black text-xs uppercase rounded-xl">+ Incluir</button>
+              ) : (
+                <form onSubmit={handleAnexarBoleto} className="bg-slate-50 p-4 rounded-2xl border grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+                  <div>
+                    <label className="text-[9px] font-black text-slate-400 uppercase block mb-1">Parcela</label>
+                    <input type="text" className="w-full p-2 border rounded-xl text-xs font-bold bg-white" value={novoBoleto.parcela} onChange={e => setNovoBoleto({ ...novoBoleto, parcela: e.target.value })} />
+                  </div>
+                  <div>
+                    <label className="text-[9px] font-black text-slate-400 uppercase block mb-1">Valor (R$) *</label>
+                    <input type="number" step="0.01" required className="w-full p-2 border rounded-xl text-xs font-bold bg-white" value={novoBoleto.valor_boleto} onChange={e => setNovoBoleto({ ...novoBoleto, valor_boleto: e.target.value })} />
+                  </div>
+                  <div>
+                    <label className="text-[9px] font-black text-slate-400 uppercase block mb-1">Vencimento *</label>
+                    <input type="date" required className="w-full p-2 border rounded-xl text-xs font-bold bg-white" value={novoBoleto.data_vencimento} onChange={e => setNovoBoleto({ ...novoBoleto, data_vencimento: e.target.value })} />
+                  </div>
+                  <button type="submit" className="py-2.5 bg-emerald-600 text-white font-black text-xs uppercase rounded-xl">+ Incluir</button>
 
-                <div className="sm:col-span-2">
-                  <input type="text" placeholder="Linha digitável (opcional)..." className="w-full p-2 border rounded-xl text-xs font-mono bg-white" value={novoBoleto.linha_digitavel} onChange={e => setNovoBoleto({ ...novoBoleto, linha_digitavel: e.target.value })} />
-                </div>
-                <div className="sm:col-span-2">
-                  <input type="file" accept=".pdf" className="text-xs font-mono" onChange={e => setArquivoBoleto(e.target.files[0])} />
-                </div>
-              </form>
+                  <div className="sm:col-span-2">
+                    <input type="text" placeholder="Linha digitável (opcional)..." className="w-full p-2 border rounded-xl text-xs font-mono bg-white" value={novoBoleto.linha_digitavel} onChange={e => setNovoBoleto({ ...novoBoleto, linha_digitavel: e.target.value })} />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <input type="file" accept=".pdf" className="text-xs font-mono" onChange={e => setArquivoBoleto(e.target.files[0])} />
+                  </div>
+                </form>
+              )}
 
               <div className="space-y-2">
                 {boletosNota.length === 0 ? (
@@ -3283,6 +3420,88 @@ export default function NotasFiscais() {
                 <button type="button" onClick={() => setModalAnexosAberto(false)} className="px-4 py-2 text-slate-400 font-black text-xs uppercase">Cancelar</button>
                 <button type="submit" disabled={enviandoAnexos} className="px-6 py-2.5 bg-amber-600 text-white font-black text-xs uppercase rounded-xl">
                   {enviandoAnexos ? 'Enviando...' : 'Salvar Anexo'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* MODAL 6: CONCILIAÇÃO E BAIXA DE FATURA DE CARTÃO (COM COMPROVANTE)    */}
+      {/* ===================================================================== */}
+      {modalConciliarCartao && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+          <div className="bg-white w-full max-w-md rounded-3xl shadow-2xl overflow-hidden">
+            <div className="p-5 text-white font-black uppercase text-xs tracking-widest flex justify-between items-center bg-indigo-700">
+              <span>💳 Conciliar & Baixar Fatura: {modalConciliarCartao.titulo}</span>
+              <button onClick={() => setModalConciliarCartao(null)} className="text-sm font-bold">✕</button>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleLiquidarCartao(modalConciliarCartao.tipoAcao, modalConciliarCartao.idAlvo, 'Paga', {
+                  encargos: encargosFatura,
+                  observacao: obsConciliacaoFatura,
+                  arquivo: comprovanteFaturaPdf
+                });
+              }}
+              className="p-6 space-y-4"
+            >
+              <div>
+                <label className="text-[10px] font-black text-slate-500 uppercase block mb-1">
+                  Encargos / Juros / IOF ou Ajuste de Centavos (R$)
+                </label>
+                <input
+                  type="number"
+                  step="0.01"
+                  placeholder="0.00 (use negativo para desconto/estorno)"
+                  className="w-full p-2.5 border-2 border-slate-100 rounded-xl text-xs font-mono font-bold"
+                  value={encargosFatura}
+                  onChange={e => setEncargosFatura(e.target.value)}
+                />
+              </div>
+
+              <div>
+                <label className="text-[10px] font-black text-slate-500 uppercase block mb-1">
+                  Observação de Conciliação Bancária
+                </label>
+                <input
+                  type="text"
+                  placeholder="Ex: Pago via débito automático Itaú em 17/01"
+                  className="w-full p-2.5 border-2 border-slate-100 rounded-xl text-xs font-bold"
+                  value={obsConciliacaoFatura}
+                  onChange={e => setObsConciliacaoFatura(e.target.value)}
+                />
+              </div>
+
+              <div>
+                <label className="text-[10px] font-black text-slate-500 uppercase block mb-1">
+                  Comprovante de Pagamento da Fatura (PDF / Imagem)
+                </label>
+                <input
+                  type="file"
+                  accept=".pdf,image/*"
+                  className="w-full text-xs p-2 border-2 border-dashed rounded-xl"
+                  onChange={e => setComprovanteFaturaPdf(e.target.files[0])}
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t">
+                <button
+                  type="button"
+                  onClick={() => setModalConciliarCartao(null)}
+                  className="px-4 py-2 text-slate-400 font-black text-xs uppercase"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={Boolean(liquidandoAlvo)}
+                  className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs uppercase rounded-xl shadow-md"
+                >
+                  {liquidandoAlvo ? 'Processando...' : '✅ Confirmar Liquidação'}
                 </button>
               </div>
             </form>

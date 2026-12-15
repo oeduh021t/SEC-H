@@ -3,6 +3,7 @@ import { BrowserRouter as Router, Routes, Route, Navigate, useLocation } from 'r
 import Sidebar from './components/Sidebar';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ProtectedRoute } from './components/ProtectedRoute';
+import RelatorioFiscalCompleto from './pages/RelatorioFiscalCompleto';
 
 // --- IMPORTAÇÃO DAS PÁGINAS ---
 import Login from './pages/Login';
@@ -201,7 +202,8 @@ function AppRoutes() {
                   <Route path="/relatorios/custos-setor" element={<ProtectedRoute allowedRoles={['admin', 'coordenador']}><RelatorioCustosSetor /></ProtectedRoute>} />
                   <Route path="/relatorios/chamados-setor" element={<ProtectedRoute allowedRoles={['admin', 'coordenador']}><RelatorioChamadosSetor /></ProtectedRoute>} />
                   <Route path="/relatorios/estoque-local" element={<ProtectedRoute allowedRoles={['admin', 'coordenador']}><RelatorioEstoqueLocal /></ProtectedRoute>} />
-                  
+                  <Route path="/relatorios/fiscal-completo" element={<ProtectedRoute allowedRoles={['admin', 'coordenador']}><RelatorioFiscalCompleto /></ProtectedRoute>} />
+
                   {/* 🔍 AUDITORIA E EXTRATOS DE FORNECEDORES */}
                   <Route path="/relatorios/fornecedores" element={<ProtectedRoute allowedRoles={['admin', 'coordenador']}><AuditoriaFornecedor /></ProtectedRoute>} />
                   <Route path="/relatorios/fornecedores/:id" element={<ProtectedRoute allowedRoles={['admin', 'coordenador']}><AuditoriaFornecedor /></ProtectedRoute>} />

@@ -510,6 +510,13 @@ const Sidebar = ({ user, onLogout, sidebarAberta, setSidebarAberta }) => {
                   {sidebarAberta && (menuRelatAberto || isRelatActive) && (
                     <div className="ml-4 mt-1 space-y-1 border-l-2 border-slate-800 pl-2">
                       <Link
+                        to="/relatorios/fiscal-completo"
+                        onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
+                        className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/relatorios/fiscal-completo') ? 'text-white bg-emerald-600 shadow-sm' : 'text-emerald-300 hover:text-white'}`}
+                      >
+                        <span>🧾 Relatório Fiscal</span>
+                      </Link>
+                      <Link
                         to="/relatorios/inventario"
                         onClick={() => { if (window.innerWidth < 1024) setSidebarAberta(false); }}
                         className={`flex items-center gap-2 p-1.5 rounded-lg text-xs font-bold transition-colors ${isActive('/relatorios/inventario') ? 'text-white bg-slate-800' : 'text-slate-400 hover:text-white'}`}
