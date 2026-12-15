@@ -1,10 +1,29 @@
 import { useEffect, useState, useRef } from 'react';
-import { useParams } from 'react-router-dom';
+import { useParams, useNavigate } from 'react-router-dom';
+
+const NIVEIS_TECNICO_ACIMA = ['tecnico', 'coordenador', 'admin', 'administrador'];
+
+const obterUsuarioAtual = () => {
+  try {
+    const raw = localStorage.getItem('user') || localStorage.getItem('usuario');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+};
 
 const ChamadoRapidoSetor = () => {
   const { setorId } = useParams();
-  const fileInputRef = useRef(null);
+  const navigate = useNavigate();
+
+  const galeriaInputRef = useRef(null);
+  const cameraFallbackInputRef = useRef(null);
   const autocompleteRef = useRef(null);
+  const videoRef = useRef(null);
+  const streamRef = useRef(null);
+  const previewUrlRef = useRef(null);
 
   const [setor, setSetor] = useState(null);
   const [carregandoSetor, setCarregandoSetor] = useState(true);
@@ -18,11 +37,56 @@ const ChamadoRapidoSetor = () => {
   const [solicitante, setSolicitante] = useState('');
   const [descricao, setDescricao] = useState('');
   const [foto, setFoto] = useState(null);
+  const [fotoPreviewUrl, setFotoPreviewUrl] = useState('');
   const [enviando, setEnviando] = useState(false);
   const [osGeradaId, setOsGeradaId] = useState(null);
 
+  // Modal de escolha: câmera vs galeria + câmera ao vivo
+  const [modalEscolhaFotoAberto, setModalEscolhaFotoAberto] = useState(false);
+  const [cameraAoVivoAberta, setCameraAoVivoAberta] = useState(false);
+  const [iniciandoCamera, setIniciandoCamera] = useState(false);
+
+  // Verifica se o usuário logado tem nível técnico ou superior
+  const usuarioLogado = obterUsuarioAtual();
+  const nivelNormalizado = String(usuarioLogado?.nivel || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  const podeVoltarModoCelular = NIVEIS_TECNICO_ACIMA.includes(nivelNormalizado);
+
+  const atualizarFotoComPreview = (arquivo) => {
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = null;
+    }
+
+    if (!arquivo) {
+      setFoto(null);
+      setFotoPreviewUrl('');
+      return;
+    }
+
+    const novaUrl = URL.createObjectURL(arquivo);
+    previewUrlRef.current = novaUrl;
+    setFoto(arquivo);
+    setFotoPreviewUrl(novaUrl);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+      }
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((track) => track.stop());
+      }
+    };
+  }, []);
+
   useEffect(() => {
     setCarregandoSetor(true);
+    setErroSetor('');
     fetch(`/api/publico/setores/${setorId}`)
       .then(async (res) => {
         const data = await res.json();
@@ -77,7 +141,6 @@ const ChamadoRapidoSetor = () => {
 
   const handleAlterarSolicitante = (valor) => {
     setSolicitante(valor);
-    // Se o usuário editar manualmente após selecionar, desvincula o ID fixo
     if (usuarioSelecionadoId) {
       setUsuarioSelecionadoId(null);
     }
@@ -85,10 +148,76 @@ const ChamadoRapidoSetor = () => {
   };
 
   const handleRemoverFoto = () => {
-    setFoto(null);
-    if (fileInputRef.current) {
-      fileInputRef.current.value = '';
+    atualizarFotoComPreview(null);
+    if (galeriaInputRef.current) galeriaInputRef.current.value = '';
+    if (cameraFallbackInputRef.current) cameraFallbackInputRef.current.value = '';
+  };
+
+  const fecharCameraAoVivo = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
     }
+    setCameraAoVivoAberta(false);
+    setIniciandoCamera(false);
+  };
+
+  const iniciarCameraNaHora = async () => {
+    setModalEscolhaFotoAberto(false);
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      cameraFallbackInputRef.current?.click();
+      return;
+    }
+
+    setIniciandoCamera(true);
+    setCameraAoVivoAberta(true);
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1280 },
+          height: { ideal: 720 }
+        },
+        audio: false
+      });
+      streamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play();
+      }
+    } catch {
+      fecharCameraAoVivo();
+      cameraFallbackInputRef.current?.click();
+    } finally {
+      setIniciandoCamera(false);
+    }
+  };
+
+  const capturarFotoDaCamera = () => {
+    if (!videoRef.current) return;
+    const video = videoRef.current;
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth || 1280;
+    canvas.height = video.videoHeight || 720;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) return;
+        const arquivoCapturado = new File(
+          [blob],
+          `chamado_setor_${setorId}_${Date.now()}.jpg`,
+          { type: 'image/jpeg', lastModified: Date.now() }
+        );
+        atualizarFotoComPreview(arquivoCapturado);
+        fecharCameraAoVivo();
+      },
+      'image/jpeg',
+      0.85
+    );
   };
 
   const handleEnviar = async (e) => {
@@ -148,6 +277,15 @@ const ChamadoRapidoSetor = () => {
           <p className="text-xs text-slate-500 font-medium">
             {erroSetor || 'Este ponto de atendimento não foi localizado.'}
           </p>
+          {podeVoltarModoCelular && (
+            <button
+              type="button"
+              onClick={() => navigate('/chamados/celular')}
+              className="w-full py-3 bg-slate-900 hover:bg-slate-800 text-white rounded-2xl font-black text-xs uppercase tracking-wider cursor-pointer"
+            >
+              📱 Voltar para Chamados (Modo Celular)
+            </button>
+          )}
         </div>
       </div>
     );
@@ -178,13 +316,25 @@ const ChamadoRapidoSetor = () => {
             A equipe de <strong>Engenharia Clínica & Manutenção</strong> já foi notificada e atenderá sua solicitação em breve.
           </p>
 
-          <button
-            type="button"
-            onClick={() => setOsGeradaId(null)}
-            className="w-full py-3.5 bg-slate-900 hover:bg-slate-800 text-white rounded-2xl font-black text-xs uppercase tracking-wider shadow-md active:scale-95 transition-all cursor-pointer"
-          >
-            + Abrir Outro Chamado neste Setor
-          </button>
+          <div className="space-y-2.5">
+            <button
+              type="button"
+              onClick={() => setOsGeradaId(null)}
+              className="w-full py-3.5 bg-slate-900 hover:bg-slate-800 text-white rounded-2xl font-black text-xs uppercase tracking-wider shadow-md active:scale-95 transition-all cursor-pointer"
+            >
+              + Abrir Outro Chamado neste Setor
+            </button>
+
+            {podeVoltarModoCelular && (
+              <button
+                type="button"
+                onClick={() => navigate('/chamados/celular')}
+                className="w-full py-3.5 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-2xl font-black text-xs uppercase tracking-wider shadow-md active:scale-95 transition-all cursor-pointer"
+              >
+                📱 Ir para Chamados (Modo Celular)
+              </button>
+            )}
+          </div>
         </div>
       </div>
     );
@@ -198,13 +348,25 @@ const ChamadoRapidoSetor = () => {
       >
         {/* TOPO */}
         <div className="bg-slate-900 text-white p-5 space-y-2">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="bg-amber-500 text-slate-950 font-black px-2.5 py-0.5 rounded-lg text-[10px] uppercase tracking-wider">
               SEC-H • Manutenção
             </span>
-            <span className="text-[10px] font-bold text-slate-400 uppercase">
-              Abertura Rápida
-            </span>
+
+            <div className="flex items-center gap-2">
+              {podeVoltarModoCelular && (
+                <button
+                  type="button"
+                  onClick={() => navigate('/chamados/celular')}
+                  className="bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase cursor-pointer"
+                >
+                  📱 Modo Celular
+                </button>
+              )}
+              <span className="text-[10px] font-bold text-slate-400 uppercase">
+                Abertura Rápida
+              </span>
+            </div>
           </div>
 
           <h1 className="text-lg font-black uppercase tracking-tight leading-snug">
@@ -304,45 +466,66 @@ const ChamadoRapidoSetor = () => {
             )}
           </div>
 
-          {/* FOTO OPCIONAL (CÂMERA OU GALERIA) */}
+          {/* FOTO OPCIONAL (ABRE MODAL PARA TIRAR NA HORA OU CARREGAR DA GALERIA) */}
           <div>
             <input
-              ref={fileInputRef}
+              ref={galeriaInputRef}
               type="file"
               accept="image/*"
               className="hidden"
               onChange={(e) => {
-                if (e.target.files?.[0]) setFoto(e.target.files[0]);
+                if (e.target.files?.[0]) atualizarFotoComPreview(e.target.files[0]);
+              }}
+            />
+            <input
+              ref={cameraFallbackInputRef}
+              type="file"
+              accept="image/*"
+              capture="environment"
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files?.[0]) atualizarFotoComPreview(e.target.files[0]);
               }}
             />
 
             {!foto ? (
               <button
                 type="button"
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() => setModalEscolhaFotoAberto(true)}
                 className="w-full py-2.5 px-3 bg-slate-50 hover:bg-slate-100 border-2 border-dashed border-slate-200 rounded-xl text-xs font-black text-slate-600 uppercase flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >
                 <span>📷</span> Tirar Foto ou Escolher da Galeria (Opcional)
               </button>
             ) : (
-              <div className="flex items-center justify-between p-2.5 bg-amber-50 border border-amber-200 rounded-xl">
+              <div className="flex items-center justify-between p-2.5 bg-amber-50 border border-amber-200 rounded-xl gap-2">
                 <div className="flex items-center gap-2 min-w-0">
-                  <img
-                    src={URL.createObjectURL(foto)}
-                    alt="Prévia"
-                    className="w-10 h-10 rounded-lg object-cover border border-amber-300 shrink-0"
-                  />
+                  {fotoPreviewUrl && (
+                    <img
+                      src={fotoPreviewUrl}
+                      alt="Prévia"
+                      className="w-10 h-10 rounded-lg object-cover border border-amber-300 shrink-0"
+                    />
+                  )}
                   <span className="text-xs font-bold text-slate-700 truncate">
                     {foto.name}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleRemoverFoto}
-                  className="text-xs font-black text-rose-600 px-2 py-1 cursor-pointer"
-                >
-                  ✕
-                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setModalEscolhaFotoAberto(true)}
+                    className="text-[10px] font-black text-amber-800 bg-amber-100 px-2 py-1 rounded-lg uppercase cursor-pointer"
+                  >
+                    Trocar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRemoverFoto}
+                    className="text-xs font-black text-rose-600 px-2 py-1 cursor-pointer"
+                  >
+                    ✕
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -356,6 +539,119 @@ const ChamadoRapidoSetor = () => {
           </button>
         </div>
       </form>
+
+      {/* MODAL ESCOLHA DA FOTO: TIRAR NA HORA VS GALERIA */}
+      {modalEscolhaFotoAberto && (
+        <div className="fixed inset-0 bg-slate-950/75 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-3 sm:p-4">
+          <div className="bg-white w-full max-w-sm rounded-3xl p-5 shadow-2xl border border-slate-200 space-y-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <span className="text-[10px] font-black uppercase tracking-wider text-amber-600 block">
+                  Anexar Imagem
+                </span>
+                <h2 className="text-base font-black text-slate-900 uppercase">
+                  Como deseja adicionar?
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModalEscolhaFotoAberto(false)}
+                className="p-2 rounded-xl bg-slate-100 text-slate-500 hover:text-slate-800 text-xs font-black cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={iniciarCameraNaHora}
+              className="w-full py-3.5 px-4 bg-blue-600 hover:bg-blue-700 text-white rounded-2xl font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 shadow-md cursor-pointer"
+            >
+              <span>📸</span>
+              <span>Tirar Foto na Hora</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setModalEscolhaFotoAberto(false);
+                galeriaInputRef.current?.click();
+              }}
+              className="w-full py-3.5 px-4 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-2xl font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <span>🖼️</span>
+              <span>Carregar da Galeria</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setModalEscolhaFotoAberto(false)}
+              className="w-full py-2.5 text-slate-400 hover:text-slate-600 font-black text-xs uppercase cursor-pointer"
+            >
+              Cancelar
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL CÂMERA AO VIVO PARA TIRAR FOTO NA HORA */}
+      {cameraAoVivoAberta && (
+        <div className="fixed inset-0 bg-slate-950 z-50 flex flex-col justify-between p-4 text-white">
+          <div className="flex items-center justify-between pb-2 border-b border-slate-800">
+            <span className="text-xs font-black uppercase tracking-wider flex items-center gap-2">
+              <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-ping"></span>
+              Capturar Foto • {setor.nome}
+            </span>
+            <button
+              type="button"
+              onClick={fecharCameraAoVivo}
+              className="px-3 py-1.5 rounded-xl bg-slate-800 text-slate-300 hover:text-white text-xs font-black uppercase cursor-pointer"
+            >
+              ✕ Fechar
+            </button>
+          </div>
+
+          <div className="relative flex-1 flex items-center justify-center my-3 rounded-2xl overflow-hidden bg-black border border-slate-800">
+            {iniciandoCamera && (
+              <span className="text-xs font-black uppercase text-slate-400 animate-pulse">
+                Abrindo câmera...
+              </span>
+            )}
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+              className="w-full h-full object-cover"
+            />
+          </div>
+
+          <div className="flex items-center justify-around pt-1">
+            <button
+              type="button"
+              onClick={() => {
+                fecharCameraAoVivo();
+                setModalEscolhaFotoAberto(true);
+              }}
+              className="px-4 py-3 rounded-2xl bg-slate-800 text-slate-200 text-xs font-black uppercase cursor-pointer"
+            >
+              Opções
+            </button>
+
+            <button
+              type="button"
+              disabled={iniciandoCamera}
+              onClick={capturarFotoDaCamera}
+              className="w-20 h-20 rounded-full bg-white border-4 border-emerald-500 flex items-center justify-center text-2xl shadow-2xl active:scale-90 transition-transform cursor-pointer disabled:opacity-40"
+              title="Tirar foto"
+            >
+              📸
+            </button>
+
+            <div className="w-16"></div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

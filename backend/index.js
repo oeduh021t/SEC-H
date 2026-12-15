@@ -7634,30 +7634,19 @@ app.get('/api/orcamentos-externos', permitirApenas(['admin', 'coordenador', 'tec
             COALESCE(f.nome_fantasia, f.razao_social, 'Prestador Avulso') AS fornecedor_nome,
             COALESCE(s.caminho, 'Geral / Manutenção') AS setor_nome,
             u_aprov.nome AS aprovado_por_nome,
-            (SELECT COUNT(*) FROM orcamentos_externos_itens oi WHERE oi.orcamento_id = o.id) AS total_itens,
-            (SELECT COUNT(*) FROM boletos b WHERE b.nota_fiscal_id = nf.id) AS total_boletos,
-            (SELECT COUNT(*) FROM boletos b WHERE b.nota_fiscal_id = nf.id AND b.status_pagamento != 'Pago' AND b.data_vencimento < CURDATE()) AS boletos_atrasados,
-            (SELECT COUNT(*) FROM boletos b WHERE b.nota_fiscal_id = nf.id AND b.status_pagamento != 'Pago' AND b.data_vencimento BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 5 DAY)) AS boletos_vencendo_breve,
-            (
-                SELECT JSON_ARRAYAGG(
-                    JSON_OBJECT(
-                        'id', oi.id,
-                        'chamado_id', oi.chamado_id,
-                        'equipamento_id', oi.equipamento_id,
-                        'item_titulo', oi.item_titulo,
-                        'descricao_proposta', oi.descricao_proposta,
-                        'valor_unitario', oi.valor_unitario
-                    )
-                )
-                FROM orcamentos_externos_itens oi
-                WHERE oi.orcamento_id = o.id
-            ) AS itens_json
+            COUNT(DISTINCT oi.id) AS total_itens,
+            COUNT(DISTINCT b.id) AS total_boletos,
+            SUM(CASE WHEN b.status_pagamento != 'Pago' AND b.data_vencimento < CURDATE() THEN 1 ELSE 0 END) AS boletos_atrasados,
+            SUM(CASE WHEN b.status_pagamento != 'Pago' AND b.data_vencimento BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 5 DAY) THEN 1 ELSE 0 END) AS boletos_vencendo_breve
         FROM orcamentos_externos o
         LEFT JOIN fornecedores f ON o.fornecedor_id = f.id
         LEFT JOIN ArvoreSetores s ON o.setor_id = s.id
         LEFT JOIN formas_pagamento fp ON o.forma_pagamento_id = fp.id
         LEFT JOIN notas_fiscais nf ON o.nota_fiscal_id = nf.id
         LEFT JOIN usuarios u_aprov ON o.aprovado_por_id = u_aprov.id
+        LEFT JOIN orcamentos_externos_itens oi ON oi.orcamento_id = o.id
+        LEFT JOIN boletos b ON b.nota_fiscal_id = nf.id
+        GROUP BY o.id
         ORDER BY o.id DESC
     `;
 
@@ -7667,17 +7656,24 @@ app.get('/api/orcamentos-externos', permitirApenas(['admin', 'coordenador', 'tec
             return res.status(500).json({ error: err.message });
         }
 
-        const formatados = (rows || []).map(r => {
-            let itens = [];
-            try {
-                itens = typeof r.itens_json === 'string' ? JSON.parse(r.itens_json) : (r.itens_json || []);
-            } catch {
-                itens = [];
-            }
-            return { ...r, itens };
-        });
+        const lista = rows || [];
+        if (lista.length === 0) return res.json([]);
 
-        res.json(formatados);
+        const ids = lista.map(r => r.id);
+        db.query(
+            `SELECT id, orcamento_id, chamado_id, equipamento_id, item_titulo, descricao_proposta, valor_unitario
+             FROM orcamentos_externos_itens WHERE orcamento_id IN (?) ORDER BY id ASC`,
+            [ids],
+            (errItens, itensRows) => {
+                const mapaItens = new Map();
+                (itensRows || []).forEach(it => {
+                    if (!mapaItens.has(it.orcamento_id)) mapaItens.set(it.orcamento_id, []);
+                    mapaItens.get(it.orcamento_id).push(it);
+                });
+
+                res.json(lista.map(r => ({ ...r, itens: mapaItens.get(r.id) || [] })));
+            }
+        );
     });
 });
 

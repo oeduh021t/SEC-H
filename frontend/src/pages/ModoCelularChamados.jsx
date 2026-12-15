@@ -39,6 +39,11 @@ const ModoCelularChamados = () => {
   const [busca, setBusca] = useState('');
   const [mostrarBusca, setMostrarBusca] = useState(false);
 
+  // Modal de Seleção Rápida de Setor para Chamado Rápido
+  const [modalSetorAberto, setModalSetorAberto] = useState(false);
+  const [setorSelecionadoModal, setSetorSelecionadoModal] = useState('');
+  const [buscaSetorModal, setBuscaSetorModal] = useState('');
+
   // Voz & Alertas
   const [audioHabilitado, setAudioHabilitado] = useState(false);
   const [planejadasAlerta, setPlanejadasAlerta] = useState([]);
@@ -630,6 +635,26 @@ const ModoCelularChamados = () => {
   const emAtendimento = ordenarPorCriticidade(chamadosFiltrados.filter(c => c.status === 'Em Atendimento'));
   const listaExibida = abaAtiva === 'abertos' ? abertos : emAtendimento;
 
+  const setoresFiltradosModal = setores.filter((s) => {
+    const termo = buscaSetorModal.trim().toLowerCase();
+    if (!termo) return true;
+    const nomeSetor = (s.setor_completo || s.nome || '').toLowerCase();
+    return nomeSetor.includes(termo) || String(s.id).includes(termo);
+  });
+
+  const abrirModalSelecaoSetor = () => {
+    setBuscaSetorModal('');
+    setSetorSelecionadoModal(setores[0]?.id ? String(setores[0].id) : '');
+    setModalSetorAberto(true);
+  };
+
+  const confirmarSetorChamadoRapido = () => {
+    if (!setorSelecionadoModal) return;
+    const idDestino = setorSelecionadoModal;
+    setModalSetorAberto(false);
+    navigate(`/abrir-chamado-setor/${idDestino}`);
+  };
+
   return (
     <div className="min-h-screen bg-slate-950 text-white font-sans flex flex-col pb-24 select-none">
 
@@ -1000,7 +1025,7 @@ const ModoCelularChamados = () => {
 
           <button
             type="button"
-            onClick={() => navigate('/chamados', { state: { abrirModal: true } })}
+            onClick={abrirModalSelecaoSetor}
             className="py-2.5 px-2 rounded-2xl font-black text-xs uppercase flex items-center justify-center gap-1.5 bg-blue-600 hover:bg-blue-500 text-white border border-blue-500 shadow-lg shadow-blue-600/20 active:scale-95 transition-all cursor-pointer"
           >
             <FiPlus className="w-4 h-4" />
@@ -1008,6 +1033,89 @@ const ModoCelularChamados = () => {
           </button>
         </div>
       </nav>
+
+      {/* MODAL DE SELEÇÃO RÁPIDA DE SETOR -> CHAMADO RÁPIDO */}
+      {modalSetorAberto && (
+        <div className="fixed inset-0 bg-black/85 backdrop-blur-sm z-[105] flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="bg-slate-900 border border-slate-800 rounded-t-3xl sm:rounded-3xl w-full max-w-md p-5 space-y-4 text-white shadow-2xl">
+            <div className="flex items-center justify-between">
+              <div>
+                <span className="text-[10px] font-black uppercase tracking-wider text-amber-400 block">
+                  Chamado Rápido
+                </span>
+                <h2 className="text-base font-black uppercase">
+                  Selecione o Setor
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModalSetorAberto(false)}
+                className="p-2 rounded-xl bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+              >
+                <FiX className="w-5 h-5" />
+              </button>
+            </div>
+
+            <input
+              type="text"
+              value={buscaSetorModal}
+              onChange={(e) => setBuscaSetorModal(e.target.value)}
+              placeholder="Buscar setor ou local..."
+              className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white outline-none focus:border-amber-500"
+              autoFocus
+            />
+
+            <div className="max-h-60 overflow-y-auto space-y-1.5 pr-1">
+              {setoresFiltradosModal.length === 0 ? (
+                <p className="text-center text-xs text-slate-500 py-6 font-bold">
+                  Nenhum setor encontrado.
+                </p>
+              ) : (
+                setoresFiltradosModal.map((s) => {
+                  const selecionada = String(setorSelecionadoModal) === String(s.id);
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => setSetorSelecionadoModal(String(s.id))}
+                      onDoubleClick={() => {
+                        setSetorSelecionadoModal(String(s.id));
+                        setModalSetorAberto(false);
+                        navigate(`/abrir-chamado-setor/${s.id}`);
+                      }}
+                      className={`w-full text-left px-3.5 py-2.5 rounded-xl border text-xs font-bold transition-all cursor-pointer ${
+                        selecionada
+                          ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                          : 'bg-slate-950 border-slate-800 text-slate-300 hover:bg-slate-800/70'
+                      }`}
+                    >
+                      📍 {s.setor_completo || s.nome}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setModalSetorAberto(false)}
+                className="py-3 rounded-xl bg-slate-800 text-slate-300 font-black text-xs uppercase cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={!setorSelecionadoModal}
+                onClick={confirmarSetorChamadoRapido}
+                className="py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-black text-xs uppercase cursor-pointer"
+              >
+                OK
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* POPUP DE MANUTENÇÃO PLANEJADA */}
       {alertaPlanejadaAtivo && (

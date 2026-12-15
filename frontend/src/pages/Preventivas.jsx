@@ -1,4 +1,4 @@
-import { useEffect, useState, useMemo } from 'react';
+import { useEffect, useState, useMemo, useRef } from 'react';
 import { Link } from 'react-router-dom';
 
 const Preventivas = () => {
@@ -30,6 +30,7 @@ const Preventivas = () => {
     const [paginaAtual, setPaginaAtual] = useState(1);
     const itensPorPagina = 15;
 
+    const timerImpressaoRef = useRef(null);
     const API_URL = '/api';
 
     const obterNivelUsuario = () => {
@@ -97,19 +98,29 @@ const Preventivas = () => {
         return 'clinica';
     };
 
-    // Impressão completa sem corte de paginação
+    // Impressão respeitando exatamente os filtros ativos e sem corte de paginação
     const handleImprimirCompleto = () => {
+        if (timerImpressaoRef.current) clearTimeout(timerImpressaoRef.current);
         setImprimindoTudo(true);
         setGruposRecolhidos({});
-        setTimeout(() => {
-            window.print();
-        }, 300);
+
+        requestAnimationFrame(() => {
+            timerImpressaoRef.current = setTimeout(() => {
+                window.print();
+            }, 250);
+        });
     };
 
     useEffect(() => {
-        const handleAposImprimir = () => setImprimindoTudo(false);
+        const handleAposImprimir = () => {
+            if (timerImpressaoRef.current) clearTimeout(timerImpressaoRef.current);
+            setImprimindoTudo(false);
+        };
         window.addEventListener('afterprint', handleAposImprimir);
-        return () => window.removeEventListener('afterprint', handleAposImprimir);
+        return () => {
+            if (timerImpressaoRef.current) clearTimeout(timerImpressaoRef.current);
+            window.removeEventListener('afterprint', handleAposImprimir);
+        };
     }, []);
 
     // Exportar Planilha Excel
@@ -201,10 +212,11 @@ const Preventivas = () => {
         return dados.filter(p => {
             if (abaDominio !== 'todos' && classificarDominio(p) !== abaDominio) return false;
 
-            const termo = busca.toLowerCase();
+            const termo = busca.trim().toLowerCase();
             const localizacao = obterLocalizacaoCompleta(p).toLowerCase();
 
             const matchesBusca =
+                !termo ||
                 (p.nome && p.nome.toLowerCase().includes(termo)) ||
                 (p.patrimonio && p.patrimonio.toLowerCase().includes(termo)) ||
                 localizacao.includes(termo) ||
@@ -227,7 +239,7 @@ const Preventivas = () => {
         }, { atrasadas: 0, criticas: 0, emDia: 0 });
     }, [dadosBaseDominio]);
 
-    // Aplicação do filtro de Status (Card)
+    // Aplicação final de todos os filtros (Domínio + Busca + Setor + Tipo + Status do Card)
     const dadosFiltrados = useMemo(() => {
         return dadosBaseDominio.filter(p => {
             if (filtroStatusCard === 'atrasadas') return p.dias_restantes < 0;
@@ -237,7 +249,35 @@ const Preventivas = () => {
         });
     }, [dadosBaseDominio, filtroStatusCard]);
 
-    // Agrupamento inteligente (por Setor/Andar ou por Tipo de Equipamento)
+    // Resumo textual dos filtros ativos para exibir na impressão
+    const resumoFiltrosAtivos = useMemo(() => {
+        const partes = [];
+        if (abaDominio !== 'todos') {
+            partes.push(
+                `Domínio: ${abaDominio === 'pmoc' ? 'PMOC' : abaDominio === 'infra' ? 'Infraestrutura' : 'Engenharia Clínica'}`
+            );
+        }
+        if (setorSelecionado !== 'todos') {
+            const sObj = setores.find(s => String(s.id) === String(setorSelecionado));
+            const nomeS = sObj ? (sObj.setor_pai_nome ? `${sObj.setor_pai_nome} > ${sObj.nome}` : sObj.nome) : setorSelecionado;
+            partes.push(`Setor: ${nomeS}`);
+        }
+        if (tipoSelecionado !== 'todos') {
+            const tObj = tipos.find(t => String(t.id) === String(tipoSelecionado));
+            partes.push(`Tipo: ${tObj ? tObj.nome : tipoSelecionado}`);
+        }
+        if (filtroStatusCard !== 'todos') {
+            partes.push(
+                `Status: ${filtroStatusCard === 'atrasadas' ? 'Atrasadas' : filtroStatusCard === 'criticas' ? 'Atenção (15d)' : 'Em Dia'}`
+            );
+        }
+        if (busca.trim()) {
+            partes.push(`Busca: "${busca.trim()}"`);
+        }
+        return partes.length > 0 ? partes.join(' • ') : 'Todos os registros (sem filtro específico)';
+    }, [abaDominio, setorSelecionado, tipoSelecionado, filtroStatusCard, busca, setores, tipos]);
+
+    // Agrupamento inteligente construído EXCLUSIVAMENTE a partir de dadosFiltrados
     const gruposSegmentados = useMemo(() => {
         if (modoAgrupamento === 'lista') return [];
 
@@ -262,7 +302,6 @@ const Preventivas = () => {
             else mapa[chave].emDia++;
         });
 
-        // Ordena os blocos colocando primeiro quem tem mais pendências atrasadas
         return Object.values(mapa).sort((a, b) => {
             if (b.atrasados !== a.atrasados) return b.atrasados - a.atrasados;
             if (b.criticos !== a.criticos) return b.criticos - a.criticos;
@@ -444,6 +483,10 @@ const Preventivas = () => {
                         width: 100% !important;
                         margin: 0 !important;
                         padding: 0 !important;
+                        overflow: visible !important;
+                    }
+                    .relatorio-container .overflow-x-auto {
+                        overflow: visible !important;
                     }
                     tr {
                         page-break-inside: avoid !important;
@@ -679,6 +722,9 @@ const Preventivas = () => {
                         </h1>
                         <p className="text-xs font-bold text-slate-400 mt-1 uppercase tracking-wider">
                             Controle segmentado de manutenção preventiva, PMOC e utilidades hospitalares
+                        </p>
+                        <p className="hidden print:block text-[11px] font-bold text-slate-700 mt-1">
+                            Filtros aplicados: {resumoFiltrosAtivos}
                         </p>
                     </div>
                     <span className="text-xs font-black text-slate-500 uppercase">
