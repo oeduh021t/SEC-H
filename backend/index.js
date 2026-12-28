@@ -4393,6 +4393,196 @@ app.delete('/api/notas-fiscais/:id', permitirApenas(['admin', 'coordenador']), (
     });
 });
 
+const { XMLParser } = require('fast-xml-parser');
+
+function limparCnpj(valor) {
+    return String(valor || '').replace(/\D/g, '');
+}
+
+function buscarFornecedorPorCnpj(cnpjLimpo) {
+    return new Promise((resolve) => {
+        if (!cnpjLimpo) return resolve(null);
+        const sql = `
+            SELECT id, nome_fantasia, cnpj
+            FROM fornecedores
+            WHERE REPLACE(REPLACE(REPLACE(cnpj, '.', ''), '/', ''), '-', '') = ?
+            LIMIT 1
+        `;
+        db.query(sql, [cnpjLimpo], (err, rows) => {
+            if (err || !rows || rows.length === 0) return resolve(null);
+            resolve(rows[0]);
+        });
+    });
+}
+
+// -------------------------------------------------------------------------
+// EXTRAÇÃO AUTOMÁTICA DE NOTA FISCAL (XML NF-e + OCR PDF/IMAGEM VIA GEMINI REST)
+// -------------------------------------------------------------------------
+app.post(
+    '/api/notas-fiscais/extrair-dados',
+    permitirApenas(['admin', 'coordenador']),
+    uploadDocumento.single('arquivo'),
+    async (req, res) => {
+        if (!req.file) {
+            return res.status(400).json({ error: 'Envie um arquivo XML, PDF ou imagem da nota.' });
+        }
+
+        const filePath = req.file.path;
+        const ext = path.extname(req.file.originalname).toLowerCase();
+        const mimetype = req.file.mimetype;
+
+        try {
+            let dadosExtraidos = {
+                origem: '',
+                numero_nf: '',
+                serie: '',
+                chave_acesso: '',
+                data_emissao: '',
+                cnpj_fornecedor: '',
+                nome_fornecedor: '',
+                valor_total: 0,
+                descricao: '',
+                itens: []
+            };
+
+            // CASO 1: XML (NF-e / NFC-e) -> instantâneo e grátis
+            if (ext === '.xml' || mimetype.includes('xml')) {
+                const xmlRaw = fs.readFileSync(filePath, 'utf-8');
+                const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_' });
+                const jsonObj = parser.parse(xmlRaw);
+
+                const infNFe = jsonObj?.nfeProc?.NFe?.infNFe || jsonObj?.NFe?.infNFe;
+                if (!infNFe) {
+                    return res.status(400).json({ error: 'XML inválido ou não é uma NF-e padrão SEFAZ.' });
+                }
+
+                const ide = infNFe.ide || {};
+                const emit = infNFe.emit || {};
+                const total = infNFe.total?.ICMSTot || {};
+                const detRaw = infNFe.det;
+                const listaDet = Array.isArray(detRaw) ? detRaw : (detRaw ? [detRaw] : []);
+                const chaveAttr = String(infNFe['@_Id'] || '').replace(/^NFe/i, '');
+
+                dadosExtraidos = {
+                    origem: 'xml',
+                    numero_nf: String(ide.nNF || ''),
+                    serie: String(ide.serie || ''),
+                    chave_acesso: chaveAttr,
+                    data_emissao: String(ide.dhEmi || ide.dEmi || '').slice(0, 10),
+                    cnpj_fornecedor: String(emit.CNPJ || emit.CPF || ''),
+                    nome_fornecedor: String(emit.xFant || emit.xNome || ''),
+                    valor_total: Number(total.vNF || 0),
+                    descricao: `Importado via XML — ${emit.xFant || emit.xNome || ''}`.trim(),
+                    itens: listaDet.map((d) => {
+                        const prod = d.prod || {};
+                        return {
+                            nome: String(prod.xProd || 'Item'),
+                            referencia: String(prod.cProd || ''),
+                            quantidade: Number(prod.qCom || 1),
+                            valor_unitario: Number(prod.vUnCom || 0)
+                        };
+                    })
+                };
+            }
+            // CASO 2: PDF ou Foto de Nota Física (DANFE, nota antiga, NFS-e, recibo)
+            else {
+                if (!process.env.GEMINI_API_KEY) {
+                    return res.status(500).json({ error: 'GEMINI_API_KEY não configurada no .env.' });
+                }
+
+                const base64Data = fs.readFileSync(filePath).toString('base64');
+                const prompt = `
+Extraia os dados desta nota fiscal (pode ser DANFE NF-e nova, nota fiscal antiga, NFS-e ou recibo) e responda APENAS com um JSON válido no seguinte formato, sem crases ou markdown:
+{
+  "numero_nf": "string apenas números",
+  "serie": "string ou vazio",
+  "chave_acesso": "44 dígitos se existir, senão vazio",
+  "data_emissao": "YYYY-MM-DD",
+  "cnpj_fornecedor": "string com ou sem pontuação",
+  "nome_fornecedor": "string",
+  "valor_total": 0.00,
+  "descricao": "resumo curto dos serviços/produtos",
+  "itens": [
+    {
+      "nome": "descrição do item/serviço",
+      "referencia": "código se houver ou vazio",
+      "quantidade": 1,
+      "valor_unitario": 0.00
+    }
+  ]
+}
+Regras:
+- valor_total e valor_unitario devem ser números (ponto decimal).
+- Se não houver itens detalhados (ex.: NFS-e de serviço), retorne 1 item com a descrição do serviço e o valor_total.
+`;
+
+                const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${process.env.GEMINI_API_KEY}`;
+
+                const apiRes = await axios.post(url, {
+                    contents: [
+                        {
+                            parts: [
+                                { text: prompt },
+                                {
+                                    inline_data: {
+                                        mime_type: req.file.mimetype,
+                                        data: base64Data
+                                    }
+                                }
+                            ]
+                        }
+                    ],
+                    generationConfig: {
+                        responseMimeType: 'application/json',
+                        temperature: 0.1
+                    }
+                });
+
+                const textoBruto = apiRes.data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+                const textoLimpo = textoBruto
+                    .replace(/```json/gi, '')
+                    .replace(/```/g, '')
+                    .trim();
+
+                const parsed = JSON.parse(textoLimpo);
+
+                dadosExtraidos = {
+                    origem: 'ocr_ia',
+                    numero_nf: String(parsed.numero_nf || ''),
+                    serie: String(parsed.serie || ''),
+                    chave_acesso: String(parsed.chave_acesso || ''),
+                    data_emissao: String(parsed.data_emissao || '').slice(0, 10),
+                    cnpj_fornecedor: String(parsed.cnpj_fornecedor || ''),
+                    nome_fornecedor: String(parsed.nome_fornecedor || ''),
+                    valor_total: Number(parsed.valor_total || 0),
+                    descricao: String(parsed.descricao || ''),
+                    itens: Array.isArray(parsed.itens) ? parsed.itens.map((it) => ({
+                        nome: String(it.nome || 'Item'),
+                        referencia: String(it.referencia || ''),
+                        quantidade: Number(it.quantidade || 1),
+                        valor_unitario: Number(it.valor_unitario || 0)
+                    })) : []
+                };
+            }
+
+            const fornecedorEncontrado = await buscarFornecedorPorCnpj(limparCnpj(dadosExtraidos.cnpj_fornecedor));
+            fs.unlink(filePath, () => {});
+
+            return res.json({
+                sucesso: true,
+                ...dadosExtraidos,
+                fornecedor_id: fornecedorEncontrado ? fornecedorEncontrado.id : null,
+                fornecedor_cadastrado_nome: fornecedorEncontrado ? fornecedorEncontrado.nome_fantasia : null
+            });
+        } catch (err) {
+            fs.unlink(filePath, () => {});
+            const detalhe = err.response?.data?.error?.message || err.message;
+            console.error('❌ Erro ao extrair dados da NF:', detalhe);
+            return res.status(500).json({ error: `Falha ao ler o documento: ${detalhe}` });
+        }
+    }
+);
+
 // -------------------------------------------------------------------------
 // LOCAIS DE ESTOQUE
 // -------------------------------------------------------------------------

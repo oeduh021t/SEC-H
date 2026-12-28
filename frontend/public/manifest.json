@@ -10,7 +10,7 @@
       "purpose": "any maskable"
     }
   ],
-  "start_url": "/chamados/celular",
+  "start_url": "/Dashboard",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait",

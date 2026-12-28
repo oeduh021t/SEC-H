@@ -95,6 +95,7 @@ export default function NotasFiscais() {
   const [arquivosNota, setArquivosNota] = useState({ xml: null, danfe: null });
   const [novosArquivosPos, setNovosArquivosPos] = useState({ xml: null, danfe: null });
   const [enviandoAnexos, setEnviandoAnexos] = useState(false);
+  const [lendoOcr, setLendoOcr] = useState(false);
 
   // Itens e Duplicatas para novo lançamento
   const [itensNovosNota, setItensNovosNota] = useState([]);
@@ -736,6 +737,119 @@ export default function NotasFiscais() {
       }
     };
     reader.readAsText(file);
+  };
+
+  const handleExtrairNotaOCR = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    // Reaproveita a foto/PDF como anexo DANFE para salvar junto com a NF
+    setArquivosNota(prev => ({ ...prev, danfe: file }));
+    setLendoOcr(true);
+
+    const formData = new FormData();
+    formData.append('arquivo', file);
+
+    try {
+      const res = await fetch(`${API_URL}/notas-fiscais/extrair-dados`, {
+        method: 'POST',
+        headers: {
+          'x-usuario-nivel': obterNivelUsuario()
+        },
+        body: formData
+      });
+
+      const data = await res.json();
+
+      if (!res.ok || !data.sucesso) {
+        alert(`❌ Erro na leitura: ${data.error || 'Não foi possível extrair os dados da nota.'}`);
+        return;
+      }
+
+      // Resolve o fornecedor pelo ID retornado ou cruzando CNPJ/nome localmente
+      let idFornecedor = data.fornecedor_id ? String(data.fornecedor_id) : '';
+      if (!idFornecedor && data.cnpj_fornecedor) {
+        const cnpjLimpo = String(data.cnpj_fornecedor).replace(/\D/g, '');
+        const fEncontrado = fornecedores.find(
+          f => f.cnpj && f.cnpj.replace(/\D/g, '') === cnpjLimpo
+        );
+        if (fEncontrado) idFornecedor = String(fEncontrado.id);
+      }
+      if (!idFornecedor && data.nome_fornecedor) {
+        const nomeBuscado = data.nome_fornecedor.toLowerCase().trim();
+        const fEncontrado = fornecedores.find(
+          f =>
+            f.nome_fantasia?.toLowerCase().includes(nomeBuscado) ||
+            f.razao_social?.toLowerCase().includes(nomeBuscado)
+        );
+        if (fEncontrado) idFornecedor = String(fEncontrado.id);
+      }
+
+      // Mapeia os itens retornados tentando casar com o estoque existente
+      const itensMapeados = Array.isArray(data.itens)
+        ? data.itens.map(it => {
+            const nomeItem = String(it.nome || 'Item').trim();
+            const refItem = String(it.referencia || '').trim();
+            const casado = estoqueItens.find(
+              ei =>
+                (ei.referencia && refItem && ei.referencia.trim() === refItem) ||
+                (ei.nome && ei.nome.toLowerCase().trim() === nomeItem.toLowerCase())
+            );
+
+            return casado
+              ? {
+                  item_id: casado.id,
+                  nome: casado.nome,
+                  referencia: casado.referencia || refItem,
+                  local_estoque_id: casado.local_estoque_id || null,
+                  quantidade: Number(it.quantidade || 1),
+                  valor_unitario: Number(it.valor_unitario || casado.valor_unitario || 0),
+                  isNovo: false
+                }
+              : {
+                  item_id: null,
+                  nome: nomeItem,
+                  referencia: refItem,
+                  local_estoque_id: null,
+                  quantidade: Number(it.quantidade || 1),
+                  valor_unitario: Number(it.valor_unitario || 0),
+                  isNovo: true
+                };
+          })
+        : [];
+
+      if (itensMapeados.length > 0) {
+        setItensNovosNota(itensMapeados);
+      }
+
+      setNovaNota(prev => ({
+        ...prev,
+        numero_nf: data.numero_nf || prev.numero_nf,
+        serie: data.serie || prev.serie,
+        chave_acesso: data.chave_acesso || prev.chave_acesso,
+        data_emissao: data.data_emissao || prev.data_emissao,
+        valor_total: data.valor_total ? String(Number(data.valor_total).toFixed(2)) : prev.valor_total,
+        fornecedor_id: idFornecedor || prev.fornecedor_id,
+        descricao:
+          data.descricao ||
+          (data.nome_fornecedor ? `Lida via OCR — ${data.nome_fornecedor}` : prev.descricao)
+      }));
+
+      alert(
+        `✅ Nota lida via OCR!\n` +
+        `• NF nº: ${data.numero_nf || 'Não identificado'}\n` +
+        `• Fornecedor: ${data.fornecedor_cadastrado_nome || data.nome_fornecedor || 'Não identificado'}\n` +
+        `• Valor Total: R$ ${Number(data.valor_total || 0).toFixed(2)}\n` +
+        `• Itens encontrados: ${itensMapeados.length}\n\n` +
+        `⚠️ Confira os campos antes de clicar em Salvar.`
+      );
+    } catch (err) {
+      console.error('Erro no OCR:', err);
+      alert('Falha de comunicação ao enviar a nota para leitura OCR.');
+    } finally {
+      setLendoOcr(false);
+      e.target.value = '';
+    }
   };
 
   const handleExportarExcel = async () => {
@@ -2470,20 +2584,51 @@ export default function NotasFiscais() {
             </div>
 
             <form onSubmit={handleSalvarNota} className="p-6 sm:p-8 space-y-6 overflow-y-auto flex-1">
-              {/* LEITURA RÁPIDA DE XML */}
+              {/* LEITURA RÁPIDA DE XML + OCR DE FOTO / PDF */}
               <div className="bg-gradient-to-r from-blue-50 via-indigo-50 to-blue-50 p-4 rounded-2xl border-2 border-dashed border-blue-200 flex flex-col sm:flex-row items-center justify-between gap-3">
                 <div>
                   <span className="text-xs font-black text-blue-700 uppercase flex items-center gap-1.5">
-                    <span>⚡</span> Auto-Preenchimento via XML NF-e
+                    <span>⚡</span> Auto-Preenchimento Inteligente (XML ou Foto/PDF)
                   </span>
                   <p className="text-[10px] text-slate-500 font-bold mt-0.5">
-                    Lê número da NF, emitente, itens e duplicatas automaticamente.
+                    Use XML quando tiver o arquivo, ou tire uma foto da nota física (DANFE, nota antiga ou NFS-e).
                   </p>
+                  {lendoOcr && (
+                    <p className="text-[10px] font-black text-indigo-700 animate-pulse mt-1">
+                      ⏳ Lendo dados da nota com IA... aguarde alguns segundos.
+                    </p>
+                  )}
                 </div>
-                <label className="cursor-pointer bg-blue-600 hover:bg-blue-700 text-white px-4 py-2.5 rounded-xl font-black text-xs uppercase tracking-wider shadow-md">
-                  📥 Carregar XML
-                  <input type="file" accept=".xml" className="hidden" onChange={handleImportarXML} />
-                </label>
+
+                <div className="flex flex-wrap gap-2 justify-end">
+                  <label className="cursor-pointer bg-blue-600 hover:bg-blue-700 text-white px-3.5 py-2.5 rounded-xl font-black text-[10px] uppercase tracking-wider shadow-md">
+                    📥 XML
+                    <input type="file" accept=".xml" className="hidden" onChange={handleImportarXML} />
+                  </label>
+
+                  <label className={`cursor-pointer bg-indigo-600 hover:bg-indigo-700 text-white px-3.5 py-2.5 rounded-xl font-black text-[10px] uppercase tracking-wider shadow-md ${lendoOcr ? 'opacity-50 pointer-events-none' : ''}`}>
+                    {lendoOcr ? '⏳ Lendo...' : '📷 Tirar Foto (OCR)'}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      className="hidden"
+                      disabled={lendoOcr}
+                      onChange={handleExtrairNotaOCR}
+                    />
+                  </label>
+
+                  <label className={`cursor-pointer bg-slate-800 hover:bg-slate-900 text-white px-3.5 py-2.5 rounded-xl font-black text-[10px] uppercase tracking-wider shadow-md ${lendoOcr ? 'opacity-50 pointer-events-none' : ''}`}>
+                    {lendoOcr ? '...' : '📄 PDF / Img (OCR)'}
+                    <input
+                      type="file"
+                      accept="image/*,application/pdf"
+                      className="hidden"
+                      disabled={lendoOcr}
+                      onChange={handleExtrairNotaOCR}
+                    />
+                  </label>
+                </div>
               </div>
 
               {/* AVISO DE TRAVA ANTI-DUPLICIDADE QUANDO COBERTA POR CARTÃO */}
@@ -2779,13 +2924,18 @@ export default function NotasFiscais() {
                 </div>
 
                 <div>
-                  <label className="text-[10px] font-black text-slate-400 uppercase block mb-1">DANFE (PDF)</label>
+                  <label className="text-[10px] font-black text-slate-400 uppercase block mb-1">DANFE (PDF / Foto)</label>
                   <input
                     type="file"
                     accept=".pdf,image/*"
                     className="w-full text-[10px] font-mono p-1.5 border rounded-xl"
                     onChange={e => setArquivosNota({ ...arquivosNota, danfe: e.target.files[0] })}
                   />
+                  {arquivosNota.danfe && (
+                    <span className="text-[9px] font-bold text-emerald-700 block mt-0.5 truncate">
+                      📎 {arquivosNota.danfe.name}
+                    </span>
+                  )}
                 </div>
 
                 <div className="sm:col-span-4">
