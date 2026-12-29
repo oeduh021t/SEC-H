@@ -90,8 +90,8 @@ export function TratarChamado() {
   // 🏥 Liberação de leito/sala bloqueada
   const [liberarLeitoAssistencial, setLiberarLeitoAssistencial] = useState(true);
 
-  // 📷 Foto de Conclusão e Câmera Direta no Navegador
-  const [fotoConclusao, setFotoConclusao] = useState(null);
+  // 📷 Múltiplas Fotos de Conclusão e Câmera Direta no Navegador
+  const [fotosConclusao, setFotosConclusao] = useState([]);
   const [modalCameraAberta, setModalCameraAberta] = useState(false);
   const [carregandoCamera, setCarregandoCamera] = useState(false);
   const videoRef = useRef(null);
@@ -368,7 +368,7 @@ export function TratarChamado() {
           type: "image/jpeg",
           lastModified: Date.now()
         });
-        setFotoConclusao(fotoArquivo);
+        setFotosConclusao((prev) => [...prev, fotoArquivo]);
         fecharCameraEmbutida();
       },
       "image/jpeg",
@@ -820,9 +820,9 @@ export function TratarChamado() {
       formData.append("impacto_assistencial", "Sem Impacto Direto");
     }
 
-    if (fotoConclusao) {
-      formData.append("foto_conclusao", fotoConclusao);
-    }
+    fotosConclusao.forEach((foto) => {
+      formData.append("fotos_conclusao", foto);
+    });
 
     try {
       const res = await fetch(`${API_URL}/chamados/${id}/atualizar`, {
@@ -836,7 +836,7 @@ export function TratarChamado() {
       if (res.ok) {
         localStorage.removeItem(CHAVE_RASCUNHO);
         setTemRascunhoRecuperado(false);
-        setFotoConclusao(null);
+        setFotosConclusao([]);
         setSetorDestinoReservaId("");
 
         if (status === "Concluído") {
@@ -930,6 +930,10 @@ export function TratarChamado() {
   const isConcluido = chamado?.status === "Concluído";
   const isEmExterna = chamado?.status === "Aguardando Externa" || Number(chamado?.em_manutencao_externa) === 1;
   const ehImpactoCritico = ["Leito/Sala Bloqueado", "Risco Iminente à Vida"].includes(chamado?.impacto_assistencial);
+
+  const listaFotosAbertura = chamado?.fotos_abertura?.length > 0
+    ? chamado.fotos_abertura.map((f) => f.url_foto)
+    : (chamado?.foto_abertura ? [chamado.foto_abertura] : []);
 
   return (
     <div className="p-3 sm:p-6 bg-slate-50 min-h-screen font-sans text-slate-800">
@@ -1190,16 +1194,25 @@ export function TratarChamado() {
               </div>
             )}
 
-            {chamado?.foto_abertura && (
+            {listaFotosAbertura.length > 0 && (
               <div>
-                <span className="text-[10px] font-black text-slate-400 uppercase block mb-1">Evidência na Abertura:</span>
-                <img
-                  src={`${BASE_URL}${chamado.foto_abertura}`}
-                  className="w-full h-36 object-cover rounded-2xl border border-slate-200 cursor-pointer hover:opacity-80 transition-opacity shadow-sm"
-                  onClick={() => abrirVisualizadorInterno(`${BASE_URL}${chamado.foto_abertura}`, `Foto de Abertura - OS #${id}`, "imagem")}
-                  alt="Foto Abertura"
-                  title="Toque para ampliar"
-                />
+                <span className="text-[10px] font-black text-slate-400 uppercase block mb-1">
+                  Evidência(s) na Abertura {listaFotosAbertura.length > 1 ? `(${listaFotosAbertura.length})` : ""}:
+                </span>
+                <div className={`grid gap-2 ${listaFotosAbertura.length === 1 ? "grid-cols-1" : "grid-cols-2"}`}>
+                  {listaFotosAbertura.map((url, idx) => (
+                    <img
+                      key={`abertura-${idx}`}
+                      src={`${BASE_URL}${url}`}
+                      className={`w-full object-cover rounded-2xl border border-slate-200 cursor-pointer hover:opacity-80 transition-opacity shadow-sm ${
+                        listaFotosAbertura.length === 1 ? "h-36" : "h-24"
+                      }`}
+                      onClick={() => abrirVisualizadorInterno(`${BASE_URL}${url}`, `Foto de Abertura ${idx + 1} - OS #${id}`, "imagem")}
+                      alt={`Foto Abertura ${idx + 1}`}
+                      title="Toque para ampliar"
+                    />
+                  ))}
+                </div>
               </div>
             )}
           </div>
@@ -1621,24 +1634,26 @@ export function TratarChamado() {
               />
             </div>
 
-            {/* 📷 EVIDÊNCIA DE CONCLUSÃO */}
+            {/* 📷 EVIDÊNCIAS DE CONCLUSÃO (MÚLTIPLAS FOTOS) */}
             {!isConcluido && (
               <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-200/80 space-y-2">
                 <label className="block text-[10px] font-black text-slate-400 uppercase tracking-wider">
                   📷 Evidência Fotográfica do Atendimento / Conclusão (Foto do "Depois")
+                  {fotosConclusao.length > 0 && ` (${fotosConclusao.length})`}
                 </label>
 
                 <input
                   ref={fileInputGaleriaRef}
                   type="file"
                   accept="image/*"
+                  multiple
                   className="hidden"
                   onChange={async (e) => {
-                    const file = e.target.files && e.target.files[0];
-                    if (file) {
-                      const fotoComprimida = await comprimirImagemSeNecessario(file);
-                      setFotoConclusao(fotoComprimida);
-                    }
+                    const files = Array.from(e.target.files || []);
+                    if (files.length === 0) return;
+                    const comprimidas = await Promise.all(files.map((f) => comprimirImagemSeNecessario(f)));
+                    setFotosConclusao((prev) => [...prev, ...comprimidas]);
+                    e.target.value = "";
                   }}
                 />
 
@@ -1648,38 +1663,38 @@ export function TratarChamado() {
                     onClick={abrirCameraEmbutida}
                     className="flex-[2] p-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-black uppercase shadow-sm active:scale-95 transition-all flex items-center justify-center gap-1.5"
                   >
-                    <span>📸</span> {fotoConclusao ? "Tirar Nova Foto (Câmera)" : "Tirar Foto com a Câmera"}
+                    <span>📸</span> {fotosConclusao.length > 0 ? "Tirar Outra Foto (Câmera)" : "Tirar Foto com a Câmera"}
                   </button>
 
                   <button
                     type="button"
                     onClick={() => fileInputGaleriaRef.current?.click()}
                     className="flex-1 p-2.5 bg-white border border-slate-200 hover:border-slate-300 rounded-xl text-xs font-black uppercase text-slate-700 shadow-xs active:scale-95 transition-all flex items-center justify-center gap-1.5"
-                    title="Carregar foto salva nos arquivos"
+                    title="Carregar foto(s) salva(s) nos arquivos"
                   >
                     <span>📁</span> Galeria
                   </button>
-
-                  {fotoConclusao && (
-                    <button
-                      type="button"
-                      onClick={() => setFotoConclusao(null)}
-                      className="px-3 py-2 bg-rose-50 text-rose-600 rounded-xl text-xs font-black uppercase hover:bg-rose-100"
-                      title="Remover foto"
-                    >
-                      ✕
-                    </button>
-                  )}
                 </div>
 
-                {fotoConclusao && (
-                  <div className="flex items-center gap-2 p-2 bg-white rounded-xl border border-emerald-200">
-                    <img
-                      src={URL.createObjectURL(fotoConclusao)}
-                      alt="Preview Conclusão"
-                      className="w-10 h-10 rounded-lg object-cover border border-slate-200 shrink-0"
-                    />
-                    <span className="text-xs font-bold text-slate-700 truncate">{fotoConclusao.name}</span>
+                {fotosConclusao.length > 0 && (
+                  <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 pt-1">
+                    {fotosConclusao.map((foto, idx) => (
+                      <div key={idx} className="relative">
+                        <img
+                          src={URL.createObjectURL(foto)}
+                          alt={`Conclusão ${idx + 1}`}
+                          className="w-full h-16 rounded-xl object-cover border border-emerald-200 shadow-xs"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setFotosConclusao((prev) => prev.filter((_, i) => i !== idx))}
+                          className="absolute -top-1.5 -right-1.5 bg-rose-600 hover:bg-rose-700 text-white w-5 h-5 rounded-full text-[10px] font-black shadow flex items-center justify-center"
+                          title="Remover foto"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>

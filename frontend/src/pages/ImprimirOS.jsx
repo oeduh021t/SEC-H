@@ -187,9 +187,22 @@ export function ImprimirOS() {
       : chamado.setor_nome) ||
     "N/A";
 
-  const fotoAberturaUrl = formatarUrlImagem(chamado.foto_abertura);
-  const fotoConclusaoUrl = formatarUrlImagem(chamado.foto_conclusao);
-  const temFotos = Boolean(fotoAberturaUrl || fotoConclusaoUrl);
+  // Múltiplas Fotos (com fallback para os campos antigos foto_abertura / foto_conclusao)
+  const fotosAberturaLista = (chamado.fotos_abertura?.length > 0
+    ? chamado.fotos_abertura.map((f) => formatarUrlImagem(f.url_foto))
+    : chamado.foto_abertura
+      ? [formatarUrlImagem(chamado.foto_abertura)]
+      : []
+  ).filter(Boolean);
+
+  const fotosConclusaoLista = (chamado.fotos_conclusao?.length > 0
+    ? chamado.fotos_conclusao.map((f) => formatarUrlImagem(f.url_foto))
+    : chamado.foto_conclusao
+      ? [formatarUrlImagem(chamado.foto_conclusao)]
+      : []
+  ).filter(Boolean);
+
+  const temFotos = fotosAberturaLista.length > 0 || fotosConclusaoLista.length > 0;
 
   const usuarioImprimindo = obterUsuarioLogado()?.nome || "Sistema";
   const dataHoraImpressao = new Date().toLocaleString("pt-BR");
@@ -252,12 +265,18 @@ export function ImprimirOS() {
           }
 
           .foto-evidencia-box {
-            height: 86px !important;
-            max-height: 86px !important;
-            padding: 2px !important;
+            min-height: 150px !important;
+            max-height: 220px !important;
+            padding: 4px !important;
           }
-          .foto-evidencia-img {
-            max-height: 78px !important;
+          .foto-evidencia-img-single {
+            max-height: 200px !important;
+            width: 100% !important;
+            object-fit: contain !important;
+          }
+          .foto-evidencia-img-multi {
+            max-height: 170px !important;
+            width: 100% !important;
             object-fit: contain !important;
           }
         }
@@ -468,58 +487,93 @@ export function ImprimirOS() {
           </div>
         </div>
 
-        {/* BOX 4: FOTOS */}
-        {temFotos && (
-          <div className="mb-2 border border-black">
-            <div className="bg-slate-100 border-b border-black px-2.5 py-0.5 text-[9px] font-black uppercase flex justify-between items-center">
-              <span>{numSecaoFotos}. Evidências Fotográficas</span>
-              <span className="text-[8px] font-bold text-slate-600">
-                REGISTRO DE CONFORMIDADE (ANTES &amp; DEPOIS)
-              </span>
-            </div>
-            <div className="grid grid-cols-2 gap-3 p-1.5">
-              <div className="text-center">
-                <span className="text-[9px] font-black text-slate-700 uppercase block mb-0.5">
-                  1. Evidência na Abertura (Antes)
+        {/* BOX 4: FOTOS (MÚLTIPLAS EM GRADE ADAPTATIVA) */}
+        {temFotos && (() => {
+          const temAntes = fotosAberturaLista.length > 0;
+          const temDepois = fotosConclusaoLista.length > 0;
+          const ambasEtapas = temAntes && temDepois;
+
+          return (
+            <div className="mb-2 border border-black">
+              <div className="bg-slate-100 border-b border-black px-2.5 py-0.5 text-[9px] font-black uppercase flex justify-between items-center">
+                <span>{numSecaoFotos}. Evidências Fotográficas</span>
+                <span className="text-[8px] font-bold text-slate-600">
+                  REGISTRO DE CONFORMIDADE {ambasEtapas ? "(ANTES & DEPOIS)" : temAntes ? "(ABERTURA)" : "(CONCLUSÃO)"}
                 </span>
-                <div className="foto-evidencia-box border border-slate-300 bg-slate-50 p-1 rounded flex items-center justify-center h-24">
-                  {fotoAberturaUrl ? (
-                    <img
-                      src={fotoAberturaUrl}
-                      alt="Evidência Antes"
-                      className="foto-evidencia-img max-h-20 max-w-full object-contain mx-auto"
-                    />
-                  ) : (
-                    <div className="text-[9px] text-slate-400 font-bold uppercase italic p-1">
-                      Sem registro fotográfico inicial
-                    </div>
-                  )}
-                </div>
               </div>
 
-              <div className="text-center">
-                <span className="text-[9px] font-black text-slate-700 uppercase block mb-0.5">
-                  2. Evidência na Conclusão (Depois)
-                </span>
-                <div className="foto-evidencia-box border border-slate-300 bg-slate-50 p-1 rounded flex items-center justify-center h-24">
-                  {fotoConclusaoUrl ? (
-                    <img
-                      src={fotoConclusaoUrl}
-                      alt="Evidência Depois"
-                      className="foto-evidencia-img max-h-20 max-w-full object-contain mx-auto"
-                    />
-                  ) : (
-                    <div className="text-[9px] text-slate-400 font-bold uppercase italic p-1">
-                      {chamado.status === "Concluído"
-                        ? "Sem registro fotográfico na conclusão"
-                        : "Aguardando conclusão do atendimento"}
+              <div className={`grid gap-3 p-2 ${ambasEtapas ? "grid-cols-2" : "grid-cols-1"}`}>
+                {temAntes && (
+                  <div className="text-center">
+                    <span className="text-[9px] font-black text-slate-700 uppercase block mb-1">
+                      Evidência na Abertura (Antes) {fotosAberturaLista.length > 1 ? `(${fotosAberturaLista.length})` : ""}
+                    </span>
+                    <div className="foto-evidencia-box border border-slate-300 bg-slate-50 p-1.5 rounded flex items-center justify-center">
+                      <div
+                        className={`grid gap-2 w-full ${
+                          fotosAberturaLista.length === 1
+                            ? "grid-cols-1"
+                            : ambasEtapas
+                              ? "grid-cols-2"
+                              : fotosAberturaLista.length === 2
+                                ? "grid-cols-2"
+                                : "grid-cols-3"
+                        }`}
+                      >
+                        {fotosAberturaLista.map((url, idx) => (
+                          <img
+                            key={`antes-${idx}`}
+                            src={url}
+                            alt={`Evidência Antes ${idx + 1}`}
+                            className={`w-full object-contain mx-auto ${
+                              fotosAberturaLista.length === 1
+                                ? "foto-evidencia-img-single max-h-52"
+                                : "foto-evidencia-img-multi max-h-44"
+                            }`}
+                          />
+                        ))}
+                      </div>
                     </div>
-                  )}
-                </div>
+                  </div>
+                )}
+
+                {temDepois && (
+                  <div className="text-center">
+                    <span className="text-[9px] font-black text-slate-700 uppercase block mb-1">
+                      Evidência na Conclusão (Depois) {fotosConclusaoLista.length > 1 ? `(${fotosConclusaoLista.length})` : ""}
+                    </span>
+                    <div className="foto-evidencia-box border border-slate-300 bg-slate-50 p-1.5 rounded flex items-center justify-center">
+                      <div
+                        className={`grid gap-2 w-full ${
+                          fotosConclusaoLista.length === 1
+                            ? "grid-cols-1"
+                            : ambasEtapas
+                              ? "grid-cols-2"
+                              : fotosConclusaoLista.length === 2
+                                ? "grid-cols-2"
+                                : "grid-cols-3"
+                        }`}
+                      >
+                        {fotosConclusaoLista.map((url, idx) => (
+                          <img
+                            key={`depois-${idx}`}
+                            src={url}
+                            alt={`Evidência Depois ${idx + 1}`}
+                            className={`w-full object-contain mx-auto ${
+                              fotosConclusaoLista.length === 1
+                                ? "foto-evidencia-img-single max-h-52"
+                                : "foto-evidencia-img-multi max-h-44"
+                            }`}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* BOX 5: PEÇAS E SERVIÇOS */}
         <div className="mb-2 border border-black">

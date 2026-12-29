@@ -77,7 +77,7 @@ const Chamados = ({ user: userProp }) => {
   const [filtroEscopo, setFiltroEscopo] = useState('todos');
   const [busca, setBusca] = useState('');
   const [chamadoSelecionado, setChamadoSelecionado] = useState(null);
-  const [fotoAbertura, setFotoAbertura] = useState(null);
+  const [fotosAbertura, setFotosAbertura] = useState([]);
 
   const [form, setForm] = useState(() => {
     const st = location.state || {};
@@ -121,6 +121,12 @@ const Chamados = ({ user: userProp }) => {
   const nivelLimpo = (user?.nivel || '').toLowerCase().trim();
   const isUsuarioComum = nivelLimpo === 'usuario';
   const isAdminOuCoord = ['admin', 'coordenador'].includes(nivelLimpo);
+
+  const adicionarFotosAbertura = (fileList) => {
+    if (!fileList || fileList.length === 0) return;
+    const novas = Array.from(fileList);
+    setFotosAbertura((prev) => [...prev, ...novas]);
+  };
 
   useEffect(() => {
     const timer = setInterval(() => setAgora(new Date()), 60000);
@@ -389,7 +395,9 @@ const Chamados = ({ user: userProp }) => {
     formData.append('leito_sala_afetada', localAfetado);
 
     formData.append('usuario_id', user?.id || '');
-    if (fotoAbertura) formData.append('foto', fotoAbertura);
+    fotosAbertura.forEach((foto) => {
+      formData.append('fotos', foto);
+    });
 
     if (isAdminOuCoord && form.isRetroativo && form.data_abertura) {
       formData.append('data_abertura', form.data_abertura);
@@ -403,7 +411,7 @@ const Chamados = ({ user: userProp }) => {
       body: formData
     }).then(() => {
       setModalAberta(false);
-      setFotoAbertura(null);
+      setFotosAbertura([]);
 
       if (tituloRef.current) tituloRef.current.value = '';
       if (descricaoRef.current) descricaoRef.current.value = '';
@@ -651,6 +659,7 @@ const Chamados = ({ user: userProp }) => {
             onClick={() => { 
               if (tituloRef.current) tituloRef.current.value = '';
               if (descricaoRef.current) descricaoRef.current.value = '';
+              setFotosAbertura([]);
               setForm({
                 setor_id: '',
                 equipamento_id: '',
@@ -934,6 +943,14 @@ const Chamados = ({ user: userProp }) => {
         const isConcluido = chamadoSelecionado.status === 'Concluído';
         const ehCriticoModal = ['Leito/Sala Bloqueado', 'Risco Iminente à Vida'].includes(chamadoSelecionado.impacto_assistencial);
 
+        const listaFotosAntes = chamadoSelecionado.fotos_abertura?.length > 0
+          ? chamadoSelecionado.fotos_abertura.map(f => f.url_foto)
+          : (chamadoSelecionado.foto_abertura ? [chamadoSelecionado.foto_abertura] : []);
+
+        const listaFotosDepois = chamadoSelecionado.fotos_conclusao?.length > 0
+          ? chamadoSelecionado.fotos_conclusao.map(f => f.url_foto)
+          : (chamadoSelecionado.foto_conclusao ? [chamadoSelecionado.foto_conclusao] : []);
+
         return (
           <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-md flex items-center justify-center z-50 p-2 sm:p-4">
             <div className="bg-white w-full max-w-6xl h-[94vh] sm:h-[92vh] rounded-3xl shadow-2xl overflow-hidden flex flex-col border border-slate-100">
@@ -1148,15 +1165,22 @@ const Chamados = ({ user: userProp }) => {
                       </h4>
                       <div className="grid grid-cols-2 gap-3">
                         <div>
-                          <label className="text-[9px] font-black text-slate-400 uppercase block mb-1">Abertura (Antes):</label>
-                          {chamadoSelecionado.foto_abertura ? (
-                            <img 
-                              src={`${BASE_URL}${chamadoSelecionado.foto_abertura}`} 
-                              className="rounded-xl border border-slate-200 w-full h-28 object-cover cursor-pointer hover:opacity-80 transition-opacity shadow-sm" 
-                              onClick={() => abrirVisualizadorInterno(chamadoSelecionado.foto_abertura, `Foto de Abertura - OS #${chamadoSelecionado.id}`, 'imagem')} 
-                              alt="Foto Abertura" 
-                              title="Toque para ampliar"
-                            />
+                          <label className="text-[9px] font-black text-slate-400 uppercase block mb-1">
+                            Abertura (Antes) {listaFotosAntes.length > 1 ? `(${listaFotosAntes.length})` : ''}:
+                          </label>
+                          {listaFotosAntes.length > 0 ? (
+                            <div className={`grid gap-1.5 ${listaFotosAntes.length === 1 ? 'grid-cols-1' : 'grid-cols-2'}`}>
+                              {listaFotosAntes.map((url, idx) => (
+                                <img
+                                  key={`antes-${idx}`}
+                                  src={`${BASE_URL}${url}`}
+                                  className={`rounded-xl border border-slate-200 w-full object-cover cursor-pointer hover:opacity-80 transition-opacity shadow-sm ${listaFotosAntes.length === 1 ? 'h-28' : 'h-16'}`}
+                                  onClick={() => abrirVisualizadorInterno(url, `Foto de Abertura ${idx + 1} - OS #${chamadoSelecionado.id}`, 'imagem')}
+                                  alt={`Foto Abertura ${idx + 1}`}
+                                  title="Toque para ampliar"
+                                />
+                              ))}
+                            </div>
                           ) : (
                             <div className="w-full h-28 rounded-xl border border-dashed border-slate-200 bg-slate-50 flex items-center justify-center text-[10px] text-slate-400 font-bold uppercase italic text-center p-2">
                               Sem foto na abertura
@@ -1165,15 +1189,22 @@ const Chamados = ({ user: userProp }) => {
                         </div>
 
                         <div>
-                          <label className="text-[9px] font-black text-slate-400 uppercase block mb-1">Conclusão (Depois):</label>
-                          {chamadoSelecionado.foto_conclusao ? (
-                            <img 
-                              src={`${BASE_URL}${chamadoSelecionado.foto_conclusao}`} 
-                              className="rounded-xl border border-slate-200 w-full h-28 object-cover cursor-pointer hover:opacity-80 transition-opacity shadow-sm" 
-                              onClick={() => abrirVisualizadorInterno(chamadoSelecionado.foto_conclusao, `Foto de Conclusão - OS #${chamadoSelecionado.id}`, 'imagem')} 
-                              alt="Foto Conclusão" 
-                              title="Toque para ampliar"
-                            />
+                          <label className="text-[9px] font-black text-slate-400 uppercase block mb-1">
+                            Conclusão (Depois) {listaFotosDepois.length > 1 ? `(${listaFotosDepois.length})` : ''}:
+                          </label>
+                          {listaFotosDepois.length > 0 ? (
+                            <div className={`grid gap-1.5 ${listaFotosDepois.length === 1 ? 'grid-cols-1' : 'grid-cols-2'}`}>
+                              {listaFotosDepois.map((url, idx) => (
+                                <img
+                                  key={`depois-${idx}`}
+                                  src={`${BASE_URL}${url}`}
+                                  className={`rounded-xl border border-slate-200 w-full object-cover cursor-pointer hover:opacity-80 transition-opacity shadow-sm ${listaFotosDepois.length === 1 ? 'h-28' : 'h-16'}`}
+                                  onClick={() => abrirVisualizadorInterno(url, `Foto de Conclusão ${idx + 1} - OS #${chamadoSelecionado.id}`, 'imagem')}
+                                  alt={`Foto Conclusão ${idx + 1}`}
+                                  title="Toque para ampliar"
+                                />
+                              ))}
+                            </div>
                           ) : (
                             <div className="w-full h-28 rounded-xl border border-dashed border-slate-200 bg-slate-50 flex items-center justify-center text-[10px] text-slate-400 font-bold uppercase italic text-center p-2">
                               Sem foto de conclusão
@@ -1649,7 +1680,7 @@ const Chamados = ({ user: userProp }) => {
                 type="button" 
                 onClick={() => { 
                   setModalAberta(false); 
-                  setFotoAbertura(null); 
+                  setFotosAbertura([]); 
                   if (tituloRef.current) tituloRef.current.value = '';
                   if (descricaoRef.current) descricaoRef.current.value = '';
                 }} 
@@ -1862,7 +1893,7 @@ const Chamados = ({ user: userProp }) => {
 
               <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-200/80 space-y-2">
                 <label className="block text-[10px] font-black text-slate-400 uppercase tracking-wider">
-                  Foto ou Evidência do Problema
+                  Fotos ou Evidências do Problema {fotosAbertura.length > 0 && `(${fotosAbertura.length})`}
                 </label>
 
                 <input 
@@ -1872,20 +1903,19 @@ const Chamados = ({ user: userProp }) => {
                   capture="environment" 
                   className="hidden" 
                   onChange={(e) => {
-                    if (e.target.files && e.target.files[0]) {
-                      setFotoAbertura(e.target.files[0]);
-                    }
+                    adicionarFotosAbertura(e.target.files);
+                    e.target.value = '';
                   }} 
                 />
                 <input 
                   ref={fileInputGaleriaRef}
                   type="file" 
                   accept="image/*" 
+                  multiple
                   className="hidden" 
                   onChange={(e) => {
-                    if (e.target.files && e.target.files[0]) {
-                      setFotoAbertura(e.target.files[0]);
-                    }
+                    adicionarFotosAbertura(e.target.files);
+                    e.target.value = '';
                   }} 
                 />
 
@@ -1907,25 +1937,25 @@ const Chamados = ({ user: userProp }) => {
                   </button>
                 </div>
 
-                {fotoAbertura && (
-                  <div className="flex items-center justify-between p-2 bg-white rounded-xl border border-amber-200">
-                    <div className="flex items-center gap-2 overflow-hidden">
-                      <img 
-                        src={URL.createObjectURL(fotoAbertura)} 
-                        alt="Preview" 
-                        className="w-9 h-9 rounded-lg object-cover border border-slate-200 shrink-0" 
-                      />
-                      <span className="text-xs font-bold text-slate-700 truncate max-w-[200px]">
-                        {fotoAbertura.name}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setFotoAbertura(null)}
-                      className="text-xs text-rose-500 font-black hover:text-rose-700 px-2 py-1"
-                    >
-                      Remover ✕
-                    </button>
+                {fotosAbertura.length > 0 && (
+                  <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 pt-1">
+                    {fotosAbertura.map((foto, idx) => (
+                      <div key={idx} className="relative">
+                        <img
+                          src={URL.createObjectURL(foto)}
+                          alt={`Preview ${idx + 1}`}
+                          className="w-full h-16 rounded-xl object-cover border border-amber-200 shadow-xs"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setFotosAbertura((prev) => prev.filter((_, i) => i !== idx))}
+                          className="absolute -top-1.5 -right-1.5 bg-rose-600 hover:bg-rose-700 text-white w-5 h-5 rounded-full text-[10px] font-black shadow flex items-center justify-center"
+                          title="Remover foto"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>
@@ -1947,7 +1977,7 @@ const Chamados = ({ user: userProp }) => {
                   type="button" 
                   onClick={() => { 
                     setModalAberta(false); 
-                    setFotoAbertura(null); 
+                    setFotosAbertura([]); 
                     if (tituloRef.current) tituloRef.current.value = '';
                     if (descricaoRef.current) descricaoRef.current.value = '';
                   }} 

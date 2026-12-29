@@ -628,6 +628,19 @@ const enviarPushEquipe = ({ titulo, mensagem, url = '/chamados', urgente = false
         }
     );
 };
+
+const salvarFotosChamado = (chamadoId, tipo, arquivos, connOuDb = db) => {
+    if (!arquivos || arquivos.length === 0) return;
+    const values = arquivos.map((arq) => [Number(chamadoId), tipo, `/uploads/${arq.filename}`]);
+    connOuDb.query(
+        'INSERT INTO chamados_fotos (chamado_id, tipo, url_foto) VALUES ?',
+        [values],
+        (err) => {
+            if (err) console.error(`⚠️ Erro ao gravar chamados_fotos (${tipo}):`, err.message);
+        }
+    );
+};
+
 // -------------------------------------------------------------------------
 // ROTAS DE EQUIPAMENTOS
 // -------------------------------------------------------------------------
@@ -1088,226 +1101,277 @@ app.get('/api/chamados/:id', permitirApenas(['admin', 'coordenador', 'tecnico', 
                     } else {
                         chamado.notas_fiscais = notasVinculadas || [];
                     }
-                    res.json(chamado);
+
+                    // 📷 Múltiplas fotos de abertura e conclusão
+                    db.query(
+                        'SELECT id, tipo, url_foto, data_upload FROM chamados_fotos WHERE chamado_id = ? ORDER BY id ASC',
+                        [id],
+                        (errFotos, fotosRows) => {
+                            const listaFotos = (!errFotos && Array.isArray(fotosRows)) ? fotosRows : [];
+                            chamado.fotos_abertura = listaFotos.filter(f => f.tipo === 'abertura');
+                            chamado.fotos_conclusao = listaFotos.filter(f => f.tipo === 'conclusao');
+                            res.json(chamado);
+                        }
+                    );
                 });
             });
         });
     });
 });
 
-app.post('/api/chamados', permitirApenas(['admin', 'coordenador', 'tecnico', 'usuario']), upload.single('foto'), (req, res) => {
-    const { 
-        setor_id, equipamento_id, titulo, descricao_problema, 
-        prioridade, category, categoria, tipo_manutencao, data_abertura,
-        impacto_assistencial, leito_sala_afetada
-    } = req.body;
-    
-    const usuario_id = req.headers['x-usuario-id'] || req.body.usuario_id || null;
-    const foto_abertura = req.file ? `/uploads/${req.file.filename}` : null;
-    const categoryFinal = categoria || category || 'Manutenção';
+app.post(
+    '/api/chamados',
+    permitirApenas(['admin', 'coordenador', 'tecnico', 'usuario']),
+    upload.fields([
+        { name: 'foto', maxCount: 1 },
+        { name: 'fotos', maxCount: 10 }
+    ]),
+    (req, res) => {
+        const { 
+            setor_id, equipamento_id, titulo, descricao_problema, 
+            prioridade, category, categoria, tipo_manutencao, data_abertura,
+            impacto_assistencial, leito_sala_afetada
+        } = req.body;
+        
+        const usuario_id = req.headers['x-usuario-id'] || req.body.usuario_id || null;
+        const arquivosAbertura = [
+            ...(req.files?.foto || []),
+            ...(req.files?.fotos || [])
+        ];
+        const foto_abertura = arquivosAbertura.length > 0 ? `/uploads/${arquivosAbertura[0].filename}` : null;
+        const categoryFinal = categoria || category || 'Manutenção';
 
-    const v_setor_id = setor_id && setor_id !== "" && setor_id !== "null" && setor_id !== "undefined" ? Number(setor_id) : null;
-    const v_equipamento_id = equipamento_id && equipamento_id !== "" && equipamento_id !== "null" && equipamento_id !== "undefined" ? Number(equipamento_id) : null;
-    const v_usuario_id = usuario_id && usuario_id !== "" && usuario_id !== "null" && usuario_id !== "undefined" ? Number(usuario_id) : null;
-    
-    const v_impacto = impacto_assistencial || 'Sem Impacto Direto';
-    const v_local_afetado = leito_sala_afetada && leito_sala_afetada.trim() !== '' ? leito_sala_afetada.trim() : null;
+        const v_setor_id = setor_id && setor_id !== "" && setor_id !== "null" && setor_id !== "undefined" ? Number(setor_id) : null;
+        const v_equipamento_id = equipamento_id && equipamento_id !== "" && equipamento_id !== "null" && equipamento_id !== "undefined" ? Number(equipamento_id) : null;
+        const v_usuario_id = usuario_id && usuario_id !== "" && usuario_id !== "null" && usuario_id !== "undefined" ? Number(usuario_id) : null;
+        
+        const v_impacto = impacto_assistencial || 'Sem Impacto Direto';
+        const v_local_afetado = leito_sala_afetada && leito_sala_afetada.trim() !== '' ? leito_sala_afetada.trim() : null;
 
-    const query = `
-        INSERT INTO chamados 
-        (setor_id, equipamento_id, usuario_abertura_id, titulo, descricao_problema, prioridade, impacto_assistencial, leito_sala_afetada, categoria, tipo_manutencao, foto_abertura, status, data_abertura) 
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Aberto', IFNULL(?, NOW()))
-    `;
-    const values = [
-        v_setor_id, 
-        v_equipamento_id, 
-        v_usuario_id, 
-        titulo, 
-        descricao_problema, 
-        prioridade || 'Média', 
-        v_impacto,
-        v_local_afetado,
-        categoryFinal, 
-        tipo_manutencao || 'Corretiva', 
-        foto_abertura,
-        data_abertura && data_abertura.trim() !== "" ? data_abertura : null
-    ];
-
-    db.query(query, values, (err, result) => {
-        if (err) {
-            console.error("❌ Erro ao abrir chamado:", err.message);
-            return res.status(500).json({ error: err.message });
-        }
-
-        const novaOsId = result.insertId;
-
-        // Notificação Telegram com Destaque de Impacto Hospitalar
-        const queryDadosTelegram = `
-            SELECT c.id, c.titulo, c.impacto_assistencial, c.leito_sala_afetada,
-                   DATE_FORMAT(c.data_abertura, '%d/%m/%Y às %H:%i') as hora_formatada, 
-                   s.nome as setor_nome, e.nome as equip_nome, e.patrimonio as equip_pat
-            FROM chamados c
-            LEFT JOIN setores s ON c.setor_id = s.id
-            LEFT JOIN equipamentos e ON c.equipamento_id = e.id
-            WHERE c.id = ?
+        const query = `
+            INSERT INTO chamados 
+            (setor_id, equipamento_id, usuario_abertura_id, titulo, descricao_problema, prioridade, impacto_assistencial, leito_sala_afetada, categoria, tipo_manutencao, foto_abertura, status, data_abertura) 
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Aberto', IFNULL(?, NOW()))
         `;
+        const values = [
+            v_setor_id, 
+            v_equipamento_id, 
+            v_usuario_id, 
+            titulo, 
+            descricao_problema, 
+            prioridade || 'Média', 
+            v_impacto,
+            v_local_afetado,
+            categoryFinal, 
+            tipo_manutencao || 'Corretiva', 
+            foto_abertura,
+            data_abertura && data_abertura.trim() !== "" ? data_abertura : null
+        ];
 
-        db.query(queryDadosTelegram, [novaOsId], (errTelegram, resultsTelegram) => {
-            if (!errTelegram && resultsTelegram.length > 0) {
-                const dados = resultsTelegram[0];
-                const ativoInfo = dados.equip_nome 
-                    ? `${dados.equip_nome} (PAT: ${dados.equip_pat || 'S/P'})` 
-                    : 'Nenhum ativo vinculado';
-
-                const ehCritico = dados.impacto_assistencial === 'Leito/Sala Bloqueado' || dados.impacto_assistencial === 'Risco Iminente à Vida';
-
-                let textoTelegram = '';
-                if (ehCritico) {
-                    textoTelegram += `🚨🚨 <b>ALERTA ASSISTENCIAL CRÍTICO</b> 🚨🚨\n`;
-                    textoTelegram += `⚠️ <b>IMPACTO:</b> ${dados.impacto_assistencial.toUpperCase()}\n`;
-                    if (dados.leito_sala_afetada) {
-                        textoTelegram += `🏥 <b>LEITO / SALA AFETADA:</b> ${dados.leito_sala_afetada}\n`;
-                    }
-                    textoTelegram += `\n`;
-                } else {
-                    textoTelegram += `🔔 <b>NOVA ORDEM DE SERVIÇO</b> 🔔\n\n`;
-                }
-
-                textoTelegram += 
-                    `🎫 <b>Número da OS:</b> #${dados.id}\n` +
-                    `📍 <b>Setor:</b> ${dados.setor_nome || 'Não Informado'}\n` +
-                    `⚙️ <b>Ativo:</b> ${ativoInfo}\n` +
-                    `📝 <b>Assunto:</b> ${dados.titulo}\n` +
-                    `⏰ <b>Hora de Abertura:</b> ${dados.hora_formatada || 'Agora'}`;
-
-                enviarTelegram(textoTelegram);
-            } else {
-                enviarTelegram(`🚨 <b>NOVA OS #${novaOsId}</b>\n📝 <b>Assunto:</b> ${titulo}`);
-            }
-        });
-
-        res.status(201).json({ message: "Chamado aberto com sucesso!", id: novaOsId });
-    });
-});
-
-app.put('/api/chamados/:id/atualizar', permitirApenas(['admin', 'coordenador', 'tecnico']), upload.single('foto_conclusao'), (req, res) => {
-    const { id } = req.params;
-    const { 
-        status, 
-        tipo_atendimento, 
-        descricao_solucao, 
-        fornecedor_id, 
-        nf_referencia, 
-        custo_servico, 
-        tecnico_responsavel, 
-        tecnico_id,
-        setor_destino_reserva_id // 📍 Setor de estoque reserva (ex: #129 ou #233)
-    } = req.body;
-    
-    const foto_conclusao = req.file ? `/uploads/${req.file.filename}` : null;
-    const tecnico_nome = tecnico_responsavel || "Técnico do Sistema";
-    const v_tecnico_id = tecnico_id && tecnico_id !== "" ? Number(tecnico_id) : null;
-    const ehConclusao = status === 'Concluído';
-
-    db.beginTransaction((err, conn) => {
-        if (err) return res.status(500).json({ error: err.message });
-
-        // 1. Busca dados do chamado para verificar o equipamento vinculado e a situação de manutenção externa
-        conn.query("SELECT id, equipamento_id, em_manutencao_externa FROM chamados WHERE id = ?", [id], (errCh, resCh) => {
-            if (errCh || resCh.length === 0) {
-                return conn.rollback(() => {
-                    conn.release();
-                    res.status(404).json({ error: "Chamado não encontrado." });
-                });
+        db.query(query, values, (err, result) => {
+            if (err) {
+                console.error("❌ Erro ao abrir chamado:", err.message);
+                return res.status(500).json({ error: err.message });
             }
 
-            const equipamentoId = resCh[0].equipamento_id;
-            const estavaEmExterna = Number(resCh[0].em_manutencao_externa) === 1;
+            const novaOsId = result.insertId;
+            salvarFotosChamado(novaOsId, 'abertura', arquivosAbertura);
 
-            // 2. Atualiza a OS: zera em_manutencao_externa caso esteja sendo concluída
-            const queryUpdate = `
-                UPDATE chamados
-                SET status = ?, 
-                    tipo_atendimento = ?, 
-                    tecnico_responsavel = ?, 
-                    tecnico_id = ?, 
-                    fornecedor_id = COALESCE(?, fornecedor_id), 
-                    nf_referencia = COALESCE(?, nf_referencia), 
-                    custo_servico = CASE WHEN ? > 0 THEN ? ELSE custo_servico END,
-                    foto_conclusao = COALESCE(?, foto_conclusao),
-                    em_manutencao_externa = CASE WHEN ? = 'Concluído' THEN 0 ELSE em_manutencao_externa END,
-                    data_conclusao = CASE WHEN ? = 'Concluído' THEN IFNULL(data_conclusao, NOW()) ELSE NULL END
-                WHERE id = ?
+            // Notificação Telegram com Destaque de Impacto Hospitalar
+            const queryDadosTelegram = `
+                SELECT c.id, c.titulo, c.impacto_assistencial, c.leito_sala_afetada,
+                       DATE_FORMAT(c.data_abertura, '%d/%m/%Y às %H:%i') as hora_formatada, 
+                       s.nome as setor_nome, e.nome as equip_nome, e.patrimonio as equip_pat
+                FROM chamados c
+                LEFT JOIN setores s ON c.setor_id = s.id
+                LEFT JOIN equipamentos e ON c.equipamento_id = e.id
+                WHERE c.id = ?
             `;
-            const valuesUpdate = [
-                status, 
-                tipo_atendimento, 
-                tecnico_nome, 
-                v_tecnico_id, 
-                fornecedor_id || null, 
-                nf_referencia || null, 
-                Number(custo_servico || 0),
-                Number(custo_servico || 0),
-                foto_conclusao, 
-                status, 
-                status, 
-                id
-            ];
 
-            conn.query(queryUpdate, valuesUpdate, (errUpdate) => {
-                if (errUpdate) {
+            db.query(queryDadosTelegram, [novaOsId], (errTelegram, resultsTelegram) => {
+                if (!errTelegram && resultsTelegram.length > 0) {
+                    const dados = resultsTelegram[0];
+                    const ativoInfo = dados.equip_nome 
+                        ? `${dados.equip_nome} (PAT: ${dados.equip_pat || 'S/P'})` 
+                        : 'Nenhum ativo vinculado';
+
+                    const ehCritico = dados.impacto_assistencial === 'Leito/Sala Bloqueado' || dados.impacto_assistencial === 'Risco Iminente à Vida';
+
+                    let textoTelegram = '';
+                    if (ehCritico) {
+                        textoTelegram += `🚨🚨 <b>ALERTA ASSISTENCIAL CRÍTICO</b> 🚨🚨\n`;
+                        textoTelegram += `⚠️ <b>IMPACTO:</b> ${dados.impacto_assistencial.toUpperCase()}\n`;
+                        if (dados.leito_sala_afetada) {
+                            textoTelegram += `🏥 <b>LEITO / SALA AFETADA:</b> ${dados.leito_sala_afetada}\n`;
+                        }
+                        textoTelegram += `\n`;
+                    } else {
+                        textoTelegram += `🔔 <b>NOVA ORDEM DE SERVIÇO</b> 🔔\n\n`;
+                    }
+
+                    textoTelegram += 
+                        `🎫 <b>Número da OS:</b> #${dados.id}\n` +
+                        `📍 <b>Setor:</b> ${dados.setor_nome || 'Não Informado'}\n` +
+                        `⚙️ <b>Ativo:</b> ${ativoInfo}\n` +
+                        `📝 <b>Assunto:</b> ${dados.titulo}\n` +
+                        `⏰ <b>Hora de Abertura:</b> ${dados.hora_formatada || 'Agora'}`;
+
+                    enviarTelegram(textoTelegram);
+                } else {
+                    enviarTelegram(`🚨 <b>NOVA OS #${novaOsId}</b>\n📝 <b>Assunto:</b> ${titulo}`);
+                }
+            });
+
+            res.status(201).json({ message: "Chamado aberto com sucesso!", id: novaOsId });
+        });
+    }
+);
+
+app.put(
+    '/api/chamados/:id/atualizar',
+    permitirApenas(['admin', 'coordenador', 'tecnico']),
+    upload.fields([
+        { name: 'foto_conclusao', maxCount: 1 },
+        { name: 'fotos_conclusao', maxCount: 10 }
+    ]),
+    (req, res) => {
+        const { id } = req.params;
+        const { 
+            status, 
+            tipo_atendimento, 
+            descricao_solucao, 
+            fornecedor_id, 
+            nf_referencia, 
+            custo_servico, 
+            tecnico_responsavel, 
+            tecnico_id,
+            setor_destino_reserva_id // 📍 Setor de estoque reserva (ex: #129 ou #233)
+        } = req.body;
+        
+        const arquivosConclusao = [
+            ...(req.files?.foto_conclusao || []),
+            ...(req.files?.fotos_conclusao || [])
+        ];
+        const foto_conclusao = arquivosConclusao.length > 0 ? `/uploads/${arquivosConclusao[0].filename}` : null;
+        const tecnico_nome = tecnico_responsavel || "Técnico do Sistema";
+        const v_tecnico_id = tecnico_id && tecnico_id !== "" ? Number(tecnico_id) : null;
+        const ehConclusao = status === 'Concluído';
+
+        db.beginTransaction((err, conn) => {
+            if (err) return res.status(500).json({ error: err.message });
+
+            // 1. Busca dados do chamado para verificar o equipamento vinculado e a situação de manutenção externa
+            conn.query("SELECT id, equipamento_id, em_manutencao_externa FROM chamados WHERE id = ?", [id], (errCh, resCh) => {
+                if (errCh || resCh.length === 0) {
                     return conn.rollback(() => {
                         conn.release();
-                        res.status(500).json({ error: errUpdate.message });
+                        res.status(404).json({ error: "Chamado não encontrado." });
                     });
                 }
 
-                // 3. Atualização do equipamento vinculado
-                const atualizarEquipamento = (ehConclusao && equipamentoId) ?
-                    new Promise((resolve, reject) => {
-                        if (estavaEmExterna) {
-                            // Se estava em externa, volta como 'Reserva'
-                            // Se informou o setor de destino (ex: 129 ou 233), atualiza; se não, mantém o setor_id atual
-                            const setorDestino = setor_destino_reserva_id && setor_destino_reserva_id !== "" 
-                                ? Number(setor_destino_reserva_id) 
-                                : null;
+                const equipamentoId = resCh[0].equipamento_id;
+                const estavaEmExterna = Number(resCh[0].em_manutencao_externa) === 1;
 
-                            const sqlEquip = setorDestino
-                                ? "UPDATE equipamentos SET status = 'Reserva', setor_id = ? WHERE id = ?"
-                                : "UPDATE equipamentos SET status = 'Reserva' WHERE id = ?";
-                            
-                            const paramsEquip = setorDestino 
-                                ? [setorDestino, equipamentoId] 
-                                : [equipamentoId];
+                // 2. Atualiza a OS: zera em_manutencao_externa caso esteja sendo concluída
+                const queryUpdate = `
+                    UPDATE chamados
+                    SET status = ?, 
+                        tipo_atendimento = ?, 
+                        tecnico_responsavel = ?, 
+                        tecnico_id = ?, 
+                        fornecedor_id = COALESCE(?, fornecedor_id), 
+                        nf_referencia = COALESCE(?, nf_referencia), 
+                        custo_servico = CASE WHEN ? > 0 THEN ? ELSE custo_servico END,
+                        foto_conclusao = COALESCE(?, foto_conclusao),
+                        em_manutencao_externa = CASE WHEN ? = 'Concluído' THEN 0 ELSE em_manutencao_externa END,
+                        data_conclusao = CASE WHEN ? = 'Concluído' THEN IFNULL(data_conclusao, NOW()) ELSE NULL END
+                    WHERE id = ?
+                `;
+                const valuesUpdate = [
+                    status, 
+                    tipo_atendimento, 
+                    tecnico_nome, 
+                    v_tecnico_id, 
+                    fornecedor_id || null, 
+                    nf_referencia || null, 
+                    Number(custo_servico || 0),
+                    Number(custo_servico || 0),
+                    foto_conclusao, 
+                    status, 
+                    status, 
+                    id
+                ];
 
-                            conn.query(sqlEquip, paramsEquip, (errEq) => {
-                                if (errEq) return reject(errEq);
-                                resolve();
-                            });
-                        } else {
-                            // Atendimento interno comum sem troca externa
-                            conn.query("UPDATE equipamentos SET status = 'Ativo' WHERE id = ?", [equipamentoId], (errEq) => {
-                                if (errEq) return reject(errEq);
-                                resolve();
-                            });
-                        }
-                    }) : Promise.resolve();
+                conn.query(queryUpdate, valuesUpdate, (errUpdate) => {
+                    if (errUpdate) {
+                        return conn.rollback(() => {
+                            conn.release();
+                            res.status(500).json({ error: errUpdate.message });
+                        });
+                    }
 
-                atualizarEquipamento.then(() => {
-                    // 4. Grava no histórico do chamado
-                    if (descricao_solucao && descricao_solucao.trim() !== "") {
-                        const queryHist = `
-                            INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro) 
-                            VALUES (?, ?, ?, ?, NOW())
-                        `;
-                        conn.query(queryHist, [id, tecnico_nome, descricao_solucao, status], (errHist) => {
-                            if (errHist) {
-                                return conn.rollback(() => {
-                                    conn.release();
-                                    res.status(500).json({ error: errHist.message });
+                    if (arquivosConclusao.length > 0) {
+                        salvarFotosChamado(id, 'conclusao', arquivosConclusao, conn);
+                    }
+
+                    // 3. Atualização do equipamento vinculado
+                    const atualizarEquipamento = (ehConclusao && equipamentoId) ?
+                        new Promise((resolve, reject) => {
+                            if (estavaEmExterna) {
+                                // Se estava em externa, volta como 'Reserva'
+                                // Se informou o setor de destino (ex: 129 ou 233), atualiza; se não, mantém o setor_id atual
+                                const setorDestino = setor_destino_reserva_id && setor_destino_reserva_id !== "" 
+                                    ? Number(setor_destino_reserva_id) 
+                                    : null;
+
+                                const sqlEquip = setorDestino
+                                    ? "UPDATE equipamentos SET status = 'Reserva', setor_id = ? WHERE id = ?"
+                                    : "UPDATE equipamentos SET status = 'Reserva' WHERE id = ?";
+                                
+                                const paramsEquip = setorDestino 
+                                    ? [setorDestino, equipamentoId] 
+                                    : [equipamentoId];
+
+                                conn.query(sqlEquip, paramsEquip, (errEq) => {
+                                    if (errEq) return reject(errEq);
+                                    resolve();
+                                });
+                            } else {
+                                // Atendimento interno comum sem troca externa
+                                conn.query("UPDATE equipamentos SET status = 'Ativo' WHERE id = ?", [equipamentoId], (errEq) => {
+                                    if (errEq) return reject(errEq);
+                                    resolve();
                                 });
                             }
+                        }) : Promise.resolve();
 
+                    atualizarEquipamento.then(() => {
+                        // 4. Grava no histórico do chamado
+                        if (descricao_solucao && descricao_solucao.trim() !== "") {
+                            const queryHist = `
+                                INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro) 
+                                VALUES (?, ?, ?, ?, NOW())
+                            `;
+                            conn.query(queryHist, [id, tecnico_nome, descricao_solucao, status], (errHist) => {
+                                if (errHist) {
+                                    return conn.rollback(() => {
+                                        conn.release();
+                                        res.status(500).json({ error: errHist.message });
+                                    });
+                                }
+
+                                conn.commit((errCommit) => {
+                                    if (errCommit) {
+                                        return conn.rollback(() => {
+                                            conn.release();
+                                            res.status(500).json({ error: errCommit.message });
+                                        });
+                                    }
+                                    conn.release();
+                                    res.json({ message: "Chamado e cronologia atualizados com sucesso!", foto_conclusao });
+                                });
+                            });
+                        } else {
                             conn.commit((errCommit) => {
                                 if (errCommit) {
                                     return conn.rollback(() => {
@@ -1316,31 +1380,20 @@ app.put('/api/chamados/:id/atualizar', permitirApenas(['admin', 'coordenador', '
                                     });
                                 }
                                 conn.release();
-                                res.json({ message: "Chamado e cronologia atualizados com sucesso!", foto_conclusao });
+                                res.json({ message: "Chamado atualizado com sucesso!", foto_conclusao });
                             });
-                        });
-                    } else {
-                        conn.commit((errCommit) => {
-                            if (errCommit) {
-                                return conn.rollback(() => {
-                                    conn.release();
-                                    res.status(500).json({ error: errCommit.message });
-                                });
-                            }
+                        }
+                    }).catch(errEqCatch => {
+                        conn.rollback(() => {
                             conn.release();
-                            res.json({ message: "Chamado atualizado com sucesso!", foto_conclusao });
+                            res.status(500).json({ error: errEqCatch.message });
                         });
-                    }
-                }).catch(errEqCatch => {
-                    conn.rollback(() => {
-                        conn.release();
-                        res.status(500).json({ error: errEqCatch.message });
                     });
                 });
             });
         });
-    });
-});
+    }
+);
 
 // ✍️ ASSINATURA DIGITAL NA IMPRESSÃO DA OS
 app.patch('/api/chamados/:id/assinar', permitirApenas(['admin', 'coordenador', 'tecnico', 'usuario']), (req, res) => {
