@@ -549,15 +549,10 @@ const Chamados = ({ user: userProp }) => {
 
   const listaSegura = Array.isArray(chamados) ? chamados : [];
 
-  const filtrados = listaSegura.filter(c => {
+  const baseFiltrada = listaSegura.filter(c => {
     if (isUsuarioComum && String(c.usuario_abertura_id) !== String(user?.id)) {
       return false;
     }
-
-    let bateStatus = false;
-    if (filtroStatus === 'Todos') bateStatus = true;
-    else if (filtroStatus === 'Aguardando Externa') bateStatus = isManutencaoExterna(c);
-    else bateStatus = c.status === filtroStatus;
 
     let bateEscopo = true;
     const nomeEscopoAtivo = (c.escopo_nome || '').toLowerCase();
@@ -578,13 +573,20 @@ const Chamados = ({ user: userProp }) => {
                       c.leito_sala_afetada?.toLowerCase().includes(busca.toLowerCase()) ||
                       c.equip_pat?.toLowerCase().includes(busca.toLowerCase());
 
-    return bateStatus && bateEscopo && bateBusca;
+    return bateEscopo && bateBusca;
   });
 
-  const totalExternos = filtrados.filter(c => isManutencaoExterna(c)).length;
-  const totalAbertos = filtrados.filter(c => c.status === 'Aberto').length;
-  const totalAtendimento = filtrados.filter(c => c.status === 'Em Atendimento').length;
-  const totalConcluidos = filtrados.filter(c => c.status === 'Concluído').length;
+  const filtrados = baseFiltrada.filter(c => {
+    if (filtroStatus === 'Todos') return true;
+    if (filtroStatus === 'Aguardando Externa') return isManutencaoExterna(c);
+    return c.status === filtroStatus;
+  });
+
+  const totalTodos = baseFiltrada.length;
+  const totalExternos = baseFiltrada.filter(c => isManutencaoExterna(c)).length;
+  const totalAbertos = baseFiltrada.filter(c => c.status === 'Aberto').length;
+  const totalAtendimento = baseFiltrada.filter(c => c.status === 'Em Atendimento').length;
+  const totalConcluidos = baseFiltrada.filter(c => c.status === 'Concluído').length;
 
   return (
     <div className="p-3 sm:p-4 bg-slate-50 min-h-screen font-sans text-slate-800">
@@ -683,7 +685,7 @@ const Chamados = ({ user: userProp }) => {
       {/* FILTROS DE STATUS */}
       <div className="flex items-center gap-2 mb-6 bg-white p-2 sm:p-3 rounded-2xl shadow-sm border border-slate-100 overflow-x-auto no-scrollbar">
         {[
-          { key: 'Todos', label: '📋 Todos', count: filtrados.length, style: 'bg-slate-900 text-white', defaultStyle: 'bg-slate-100 text-slate-600' },
+          { key: 'Todos', label: '📋 Todos', count: totalTodos, style: 'bg-slate-900 text-white', defaultStyle: 'bg-slate-100 text-slate-600' },
           { key: 'Aberto', label: '🔴 Abertos', count: totalAbertos, style: 'bg-red-500 text-white', defaultStyle: 'bg-red-50 text-red-700' },
           { key: 'Em Atendimento', label: '🟡 Em Atendimento', count: totalAtendimento, style: 'bg-amber-500 text-white', defaultStyle: 'bg-amber-50 text-amber-700' },
           { key: 'Aguardando Externa', label: '🚚 Manutenção Externa', count: totalExternos, style: 'bg-purple-600 text-white', defaultStyle: 'bg-purple-50 text-purple-700' },
