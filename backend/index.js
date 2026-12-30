@@ -1789,7 +1789,7 @@ app.delete('/api/chamados/:chamadoId/itens/:itemId', permitirApenas(['admin', 'c
 });
 
 // -------------------------------------------------------------------------
-// ROTAS DE PREVENTIVAS
+// ROTAS DE PREVENTIVAS & PRONTUÁRIO (REFATORADO)
 // -------------------------------------------------------------------------
 app.get('/api/preventivas', permitirApenas(['admin', 'coordenador', 'tecnico', 'usuario']), (req, res) => {
     const query = `
@@ -1798,23 +1798,23 @@ app.get('/api/preventivas', permitirApenas(['admin', 'coordenador', 'tecnico', '
             e.nome, 
             e.patrimonio, 
             e.setor_id, 
-            s.nome as setor_nome,
-            sp.nome as setor_pai_nome,
+            s.nome AS setor_nome,
+            sp.nome AS setor_pai_nome,
             CASE 
                 WHEN sp.nome IS NOT NULL AND sp.nome != '' THEN CONCAT(sp.nome, ' > ', s.nome)
                 ELSE s.nome 
             END AS setor_completo,
             e.data_ultima_preventiva, 
             e.periodicidade_preventiva,
-            IFNULL(t.nome, 'Aparelho') as tipo_nome,
+            IFNULL(t.nome, 'Aparelho') AS tipo_nome,
             e.tipo_id,
-            DATE_ADD(COALESCE(e.data_ultima_preventiva, CURDATE()), INTERVAL e.periodicidade_preventiva DAY) as data_vencimento,
-            DATEDIFF(DATE_ADD(COALESCE(e.data_ultima_preventiva, CURDATE()), INTERVAL e.periodicidade_preventiva DAY), CURDATE()) as dias_restantes
+            DATE_ADD(COALESCE(e.data_ultima_preventiva, CURDATE()), INTERVAL e.periodicidade_preventiva DAY) AS data_vencimento,
+            DATEDIFF(DATE_ADD(COALESCE(e.data_ultima_preventiva, CURDATE()), INTERVAL e.periodicidade_preventiva DAY), CURDATE()) AS dias_restantes
         FROM equipamentos e
         LEFT JOIN setores s ON e.setor_id = s.id
         LEFT JOIN setores sp ON s.setor_pai_id = sp.id
         LEFT JOIN tipos_equipamentos t ON e.tipo_id = t.id
-        WHERE (e.status IN ('Ativo', 'Em Manutenção', 'Inoperante', 'Reserva'))
+        WHERE e.status IN ('Ativo', 'Em Manutenção', 'Inoperante', 'Reserva')
           AND e.periodicidade_preventiva > 0
         ORDER BY dias_restantes ASC
     `;
@@ -1830,31 +1830,65 @@ app.get('/api/preventivas', permitirApenas(['admin', 'coordenador', 'tecnico', '
 
 app.post('/api/preventivas/baixa', permitirApenas(['admin', 'coordenador', 'tecnico']), uploadDocumento.single('arquivo'), (req, res) => {
     const { equipamento_id, relatorio_tecnico, tecnico_nome } = req.body;
+    const equipId = Number(equipamento_id);
+
+    if (!equipId || isNaN(equipId)) {
+        return res.status(400).json({ error: "ID do equipamento inválido para baixa de preventiva." });
+    }
+
     const url_anexo = req.file ? `/uploads/${req.file.filename}` : null;
+    const relatorioLimpo = (relatorio_tecnico || '').trim() || 'Preventiva realizada sem observações adicionais.';
+    const tecnico = (tecnico_nome || '').trim() || 'Técnico';
 
     db.beginTransaction((err, conn) => {
-        if (err) return res.status(500).json(err);
+        if (err) return res.status(500).json({ error: err.message });
         
-        conn.query("UPDATE equipamentos SET data_ultima_preventiva = CURDATE() WHERE id = ?", [equipamento_id], (errUp) => {
-            if (errUp) return conn.rollback(() => { conn.release(); res.status(500).json(errUp); });
-            
-            const historicoTexto = `[ID EQUIP: ${equipamento_id}] RELATÓRIO DE PREVENTIVA: ${relatorio_tecnico}`;
-            const queryHist = `
-                INSERT INTO chamados_historico 
-                (chamado_id, tecnico_nome, texto_historico, status_momento, arquivo_url, data_registro) 
-                VALUES (NULL, ?, ?, 'Preventiva Realizada', ?, NOW())
-            `;
-            
-            conn.query(queryHist, [tecnico_nome || 'Técnico', historicoTexto, url_anexo], (errHist) => {
-                if (errHist) return conn.rollback(() => { conn.release(); res.status(500).json(errHist); });
+        conn.query(
+            "UPDATE equipamentos SET data_ultima_preventiva = CURDATE() WHERE id = ?",
+            [equipId],
+            (errUp, resultUp) => {
+                if (errUp) {
+                    return conn.rollback(() => {
+                        conn.release();
+                        res.status(500).json({ error: errUp.message });
+                    });
+                }
+
+                if (resultUp.affectedRows === 0) {
+                    return conn.rollback(() => {
+                        conn.release();
+                        res.status(404).json({ error: "Equipamento não encontrado." });
+                    });
+                }
                 
-                conn.commit((errCommit) => {
-                    if (errCommit) return conn.rollback(() => { conn.release(); res.status(500).json(errCommit); });
-                    conn.release();
-                    res.json({ message: "Baixa de preventiva registrada com sucesso!" });
+                const historicoTexto = `[ID EQUIP: ${equipId}] RELATÓRIO DE PREVENTIVA: ${relatorioLimpo}`;
+                const queryHist = `
+                    INSERT INTO chamados_historico 
+                    (chamado_id, tecnico_nome, texto_historico, status_momento, arquivo_url, data_registro) 
+                    VALUES (NULL, ?, ?, 'Preventiva Realizada', ?, NOW())
+                `;
+                
+                conn.query(queryHist, [tecnico, historicoTexto, url_anexo], (errHist) => {
+                    if (errHist) {
+                        return conn.rollback(() => {
+                            conn.release();
+                            res.status(500).json({ error: errHist.message });
+                        });
+                    }
+                    
+                    conn.commit((errCommit) => {
+                        if (errCommit) {
+                            return conn.rollback(() => {
+                                conn.release();
+                                res.status(500).json({ error: errCommit.message });
+                            });
+                        }
+                        conn.release();
+                        res.json({ message: "Baixa de preventiva registrada com sucesso!" });
+                    });
                 });
-            });
-        });
+            }
+        );
     });
 });
 
@@ -1865,7 +1899,7 @@ app.get('/api/equipamentos/:id/prontuario', (req, res) => {
     const queryEquip = `
         SELECT 
             e.*, 
-            s.nome as setor_nome,
+            s.nome AS setor_nome,
             (
                 COALESCE(e.valor, 0.00) +
                 COALESCE((
@@ -1896,9 +1930,17 @@ app.get('/api/equipamentos/:id/prontuario', (req, res) => {
                 WHERE c.equipamento_id = e.id
             ) AS total_chamados,
             (
-                SELECT COUNT(*) 
-                FROM manutencoes_planejadas mp 
-                WHERE mp.equipamento_id = e.id AND mp.status = 'Concluído'
+                (
+                    SELECT COUNT(*) 
+                    FROM manutencoes_planejadas mp 
+                    WHERE mp.equipamento_id = e.id 
+                      AND mp.status = 'Concluído'
+                ) + (
+                    SELECT COUNT(*) 
+                    FROM chamados_historico ch 
+                    WHERE ch.texto_historico LIKE CONCAT('%[ID EQUIP: ', e.id, ']%')
+                      AND ch.status_momento = 'Preventiva Realizada'
+                )
             ) AS total_preventivas
         FROM equipamentos e 
         LEFT JOIN setores s ON e.setor_id = s.id 
@@ -1913,7 +1955,7 @@ app.get('/api/equipamentos/:id/prontuario', (req, res) => {
             return res.status(500).json({ error: errEquip.message });
         }
 
-        if (rowsEquip.length === 0) {
+        if (!rowsEquip || rowsEquip.length === 0) {
             return res.status(404).json({ error: 'Equipamento não encontrado' });
         }
 
@@ -1923,67 +1965,67 @@ app.get('/api/equipamentos/:id/prontuario', (req, res) => {
         const queryTimeline = `
             (
                 SELECT 
-                    c.data_abertura as data, 
-                    c.titulo as evento, 
-                    'Abertura OS' as tipo, 
-                    'Usuário' as responsavel, 
+                    c.data_abertura AS data, 
+                    c.titulo AS evento, 
+                    'Abertura OS' AS tipo, 
+                    'Usuário' AS responsavel, 
                     c.status, 
-                    c.id as ref_id, 
-                    NULL as url_anexo 
+                    c.id AS ref_id, 
+                    NULL AS url_anexo 
                 FROM chamados c 
                 WHERE c.equipamento_id = ?
             )
-            UNION
+            UNION ALL
             (
                 SELECT 
-                    h.data_registro as data, 
-                    h.texto_historico as evento, 
-                    'Intervenção Técnica' as tipo, 
-                    h.tecnico_nome as responsavel, 
-                    h.status_momento as status, 
-                    c.id as ref_id, 
-                    COALESCE(d.url_arquivo, h.arquivo_url) as url_anexo
+                    h.data_registro AS data, 
+                    h.texto_historico AS evento, 
+                    'Intervenção Técnica' AS tipo, 
+                    h.tecnico_nome AS responsavel, 
+                    h.status_momento AS status, 
+                    c.id AS ref_id, 
+                    COALESCE(d.url_arquivo, h.arquivo_url) AS url_anexo
                 FROM chamados_historico h 
                 JOIN chamados c ON h.chamado_id = c.id 
                 LEFT JOIN documentos d ON d.chamado_id = c.id AND h.texto_historico LIKE CONCAT('%', d.nome_original, '%')
                 WHERE c.equipamento_id = ?
             )
-            UNION
+            UNION ALL
             (
                 SELECT 
-                    data_registro as data, 
-                    texto_historico as evento, 
-                    'Preventiva' as tipo, 
-                    tecnico_nome as responsavel, 
-                    status_momento as status, 
-                    0 as ref_id, 
-                    arquivo_url as url_anexo
+                    data_registro AS data, 
+                    texto_historico AS evento, 
+                    'Preventiva' AS tipo, 
+                    tecnico_nome AS responsavel, 
+                    status_momento AS status, 
+                    0 AS ref_id, 
+                    arquivo_url AS url_anexo
                 FROM chamados_historico 
                 WHERE texto_historico LIKE CONCAT('%[ID EQUIP: ', ?, ']%')
             )
-            UNION
+            UNION ALL
             (
                 SELECT 
-                    data_movimentacao as data, 
-                    descricao_log as evento, 
-                    'Movimentação' as tipo, 
-                    tecnico_nome as responsavel, 
-                    status_novo as status, 
-                    0 as ref_id, 
-                    NULL as url_anexo
+                    data_movimentacao AS data, 
+                    descricao_log AS evento, 
+                    'Movimentação' AS tipo, 
+                    tecnico_nome AS responsavel, 
+                    status_novo AS status, 
+                    0 AS ref_id, 
+                    NULL AS url_anexo
                 FROM equipamentos_historico 
                 WHERE equipamento_id = ?
             )
-            UNION
+            UNION ALL
             (
                 SELECT 
-                    data_programada as data, 
-                    CONCAT('[PLANEJADA] ', titulo, ' (Motivo: ', IFNULL(motivo_janela, 'Não informado'), ')') as evento, 
-                    'Manutenção Planejada' as tipo, 
-                    criado_por_nome as responsavel, 
+                    data_programada AS data, 
+                    CONCAT('[PLANEJADA] ', titulo, ' (Motivo: ', IFNULL(motivo_janela, 'Não informado'), ')') AS evento, 
+                    'Manutenção Planejada' AS tipo, 
+                    criado_por_nome AS responsavel, 
                     status, 
-                    IFNULL(chamado_execucao_id, 0) as ref_id, 
-                    NULL as url_anexo
+                    IFNULL(chamado_execucao_id, 0) AS ref_id, 
+                    NULL AS url_anexo
                 FROM manutencoes_planejadas 
                 WHERE equipamento_id = ?
             )
@@ -2000,8 +2042,8 @@ app.get('/api/equipamentos/:id/prontuario', (req, res) => {
                 oi.valor_unitario,
                 o.codigo_orcamento,
                 o.data_emissao,
-                o.status as orcamento_status,
-                COALESCE(f.nome_fantasia, f.razao_social, 'Prestador Autorizado') as fornecedor_nome
+                o.status AS orcamento_status,
+                COALESCE(f.nome_fantasia, f.razao_social, 'Prestador Autorizado') AS fornecedor_nome
             FROM orcamentos_externos_itens oi
             INNER JOIN orcamentos_externos o ON oi.orcamento_id = o.id
             LEFT JOIN fornecedores f ON o.fornecedor_id = f.id
