@@ -1,11 +1,15 @@
 import { useEffect, useState, useRef } from "react";
-import { useParams, useNavigate } from "react-router-dom";
+import { useParams, useNavigate, useLocation } from "react-router-dom";
 import SignaturePad from "react-signature-canvas";
 
 export function ImprimirOS() {
   const { id } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
+  const modoCompleto = new URLSearchParams(location.search).get("completo") === "1";
+
   const [chamado, setChamado] = useState(null);
+  const [documentos, setDocumentos] = useState([]);
   const [loading, setLoading] = useState(true);
   const [nomes, setNomes] = useState({ tecnico: "", setor: "" });
 
@@ -30,11 +34,19 @@ export function ImprimirOS() {
 
   const carregarOS = async () => {
     try {
-      const res = await fetch(`${API_URL}/chamados/${id}`, {
-        headers: { "x-usuario-nivel": obterNivelUsuario() }
-      });
+      const headers = { "x-usuario-nivel": obterNivelUsuario() };
+      const [res, resDocs] = await Promise.all([
+        fetch(`${API_URL}/chamados/${id}`, { headers }),
+        fetch(`${API_URL}/documentos?chamado_id=${id}`, { headers }).catch(() => null)
+      ]);
+
       const data = await res.json();
       setChamado(data);
+
+      if (resDocs && resDocs.ok) {
+        const docsData = await resDocs.json();
+        setDocumentos(Array.isArray(docsData) ? docsData : []);
+      }
 
       const tecnicoPadrao =
         data.tecnico_responsavel_efetivo ||
@@ -214,10 +226,12 @@ export function ImprimirOS() {
   const numSecaoRelatorio = secaoAtual++;
   const numSecaoFotos = temFotos ? secaoAtual++ : null;
   const numSecaoPecas = secaoAtual++;
+  const numSecaoHistorico = modoCompleto ? secaoAtual++ : null;
+  const numSecaoAnexos = modoCompleto && documentos.length > 0 ? secaoAtual++ : null;
 
   return (
     <div className="p-2 md:p-4 max-w-[210mm] mx-auto text-black bg-white">
-      {/* CSS DE IMPRESSÃO TRAVADO EM EXATAMENTE 1 FOLHA */}
+      {/* CSS DE IMPRESSÃO: 1 FOLHA NO MODO RESUMO | MÚLTIPLAS PÁGINAS NO DOSSIÊ COMPLETO */}
       <style>{`
         @page {
           size: A4 portrait;
@@ -232,7 +246,7 @@ export function ImprimirOS() {
             background: white !important;
             -webkit-print-color-adjust: exact !important;
             print-color-adjust: exact !important;
-            overflow: hidden !important;
+            overflow: ${modoCompleto ? "visible" : "hidden"} !important;
           }
 
           body * {
@@ -249,19 +263,26 @@ export function ImprimirOS() {
             left: 0;
             top: 0;
             width: 100% !important;
-            max-height: 282mm !important;
+            ${modoCompleto ? "" : "max-height: 282mm !important;"}
             border: 1.5px solid #000 !important;
             padding: 9px 13px !important;
             margin: 0 !important;
             box-sizing: border-box !important;
-            page-break-after: avoid !important;
-            page-break-before: avoid !important;
-            page-break-inside: avoid !important;
-            break-inside: avoid !important;
+            ${modoCompleto ? "" : `
+              page-break-after: avoid !important;
+              page-break-before: avoid !important;
+              page-break-inside: avoid !important;
+              break-inside: avoid !important;
+            `}
           }
 
           .hide-print {
             display: none !important;
+          }
+
+          .bloco-nao-quebrar {
+            page-break-inside: avoid !important;
+            break-inside: avoid !important;
           }
 
           .foto-evidencia-box {
@@ -283,12 +304,24 @@ export function ImprimirOS() {
       `}</style>
 
       {/* BOTÕES DE AÇÃO */}
-      <div className="flex gap-3 justify-center mb-4 hide-print">
+      <div className="flex flex-wrap gap-3 justify-center mb-4 hide-print">
         <button
           onClick={() => window.print()}
           className="bg-slate-800 text-white px-6 py-2 rounded-lg font-bold flex items-center gap-2 text-sm hover:bg-slate-900 transition"
         >
-          🖨️ IMPRIMIR OS
+          🖨️ {modoCompleto ? "IMPRIMIR DOSSIÊ COMPLETO" : "IMPRIMIR OS"}
+        </button>
+        <button
+          onClick={() =>
+            navigate(
+              modoCompleto
+                ? `/chamados/${id}/imprimir`
+                : `/chamados/${id}/imprimir?completo=1`
+            )
+          }
+          className="bg-indigo-600 text-white px-5 py-2 rounded-lg font-bold text-sm hover:bg-indigo-700 transition"
+        >
+          {modoCompleto ? "📄 VER RESUMO (1 FOLHA)" : "📑 VER DOSSIÊ COMPLETO"}
         </button>
         <button
           onClick={() => navigate(-1)}
@@ -308,6 +341,7 @@ export function ImprimirOS() {
             </h1>
             <p className="text-[10px] font-bold text-slate-600 uppercase tracking-wider mt-0.5">
               Engenharia Clínica &amp; Manutenção Predial
+              {modoCompleto ? " • Dossiê Completo da OS" : ""}
             </p>
           </div>
           <div className="text-right">
@@ -376,7 +410,7 @@ export function ImprimirOS() {
         </div>
 
         {/* BOX 1: DADOS DO ATIVO / LOCAL E RESPONSÁVEIS */}
-        <div className="mb-2 border border-black">
+        <div className="mb-2 border border-black bloco-nao-quebrar">
           <div className="bg-slate-100 border-b border-black px-2.5 py-0.5 text-[9px] font-black uppercase flex justify-between items-center">
             <span>
               {numSecaoAtivo}. Identificação do{" "}
@@ -421,7 +455,7 @@ export function ImprimirOS() {
 
         {/* BOX 2: DADOS DO FORNECEDOR / TERCEIRIZADO */}
         {temTerceirizado && (
-          <div className="mb-2 border border-black">
+          <div className="mb-2 border border-black bloco-nao-quebrar">
             <div className="bg-slate-100 border-b border-black px-2.5 py-0.5 text-[9px] font-black uppercase flex justify-between">
               <span>{numSecaoTerceirizado}. Prestação de Serviço Terceirizado / Orçamento</span>
               <span className="font-bold text-[8.5px]">
@@ -461,7 +495,7 @@ export function ImprimirOS() {
         )}
 
         {/* BOX 3: RELATÓRIO TÉCNICO */}
-        <div className="mb-2 border border-black">
+        <div className="mb-2 border border-black bloco-nao-quebrar">
           <div className="bg-slate-100 border-b border-black px-2.5 py-0.5 text-[9px] font-black uppercase">
             {numSecaoRelatorio}. Descrição Técnica do Atendimento
           </div>
@@ -494,7 +528,7 @@ export function ImprimirOS() {
           const ambasEtapas = temAntes && temDepois;
 
           return (
-            <div className="mb-2 border border-black">
+            <div className="mb-2 border border-black bloco-nao-quebrar">
               <div className="bg-slate-100 border-b border-black px-2.5 py-0.5 text-[9px] font-black uppercase flex justify-between items-center">
                 <span>{numSecaoFotos}. Evidências Fotográficas</span>
                 <span className="text-[8px] font-bold text-slate-600">
@@ -576,7 +610,7 @@ export function ImprimirOS() {
         })()}
 
         {/* BOX 5: PEÇAS E SERVIÇOS */}
-        <div className="mb-2 border border-black">
+        <div className="mb-2 border border-black bloco-nao-quebrar">
           <div className="bg-slate-100 border-b border-black px-2.5 py-0.5 text-[9px] font-black uppercase">
             {numSecaoPecas}. Peças, Insumos e Serviços Aplicados
           </div>
@@ -665,9 +699,105 @@ export function ImprimirOS() {
           </table>
         </div>
 
+        {/* SEÇÕES EXTRAS: APENAS NO MODO DOSSIÊ COMPLETO (?completo=1) */}
+        {modoCompleto && (
+          <>
+            {/* HISTÓRICO COMPLETO COM PRINTS COLADOS (CTRL + V) */}
+            <div className="mb-2 border border-black">
+              <div className="bg-slate-100 border-b border-black px-2.5 py-0.5 text-[9px] font-black uppercase">
+                {numSecaoHistorico}. Acompanhamento Completo &amp; Prints ({chamado.historico?.length || 0})
+              </div>
+              <div className="p-2 space-y-2">
+                {chamado.historico?.length > 0 ? (
+                  [...chamado.historico].reverse().map((h, i) => (
+                    <div
+                      key={i}
+                      className="bloco-nao-quebrar border border-slate-300 rounded p-2 bg-slate-50/50 text-[10.5px]"
+                    >
+                      <div className="flex justify-between items-center border-b border-slate-200 pb-0.5 mb-1">
+                        <span className="font-black uppercase text-slate-800">
+                          {h.tecnico_nome || "Atendimento"}
+                          {h.status_momento ? ` • ${h.status_momento}` : ""}
+                        </span>
+                        <span className="font-mono text-[9px] text-slate-500">
+                          {formatarData(h.data_registro)}
+                        </span>
+                      </div>
+                      <p className="whitespace-pre-wrap text-slate-800 leading-snug">
+                        {h.texto_historico}
+                      </p>
+
+                      {Array.isArray(h.fotos) && h.fotos.length > 0 && (
+                        <div
+                          className={`grid gap-2 mt-2 ${
+                            h.fotos.length === 1 ? "grid-cols-1" : "grid-cols-2"
+                          }`}
+                        >
+                          {h.fotos.map((url, idx) => (
+                            <img
+                              key={`print-${i}-${idx}`}
+                              src={formatarUrlImagem(url)}
+                              alt={`Print ${idx + 1}`}
+                              className="w-full max-h-60 object-contain border border-slate-300 rounded bg-white"
+                            />
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))
+                ) : (
+                  <p className="text-[10px] text-slate-400 italic text-center py-2">
+                    Nenhum registro de acompanhamento nesta OS.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {/* ANEXOS / LAUDOS */}
+            {documentos.length > 0 && (
+              <div className="mb-2 border border-black bloco-nao-quebrar">
+                <div className="bg-slate-100 border-b border-black px-2.5 py-0.5 text-[9px] font-black uppercase">
+                  {numSecaoAnexos}. Laudos &amp; Anexos ({documentos.length})
+                </div>
+                <div className="p-2 space-y-2">
+                  {documentos.map((doc) => {
+                    const isImg =
+                      doc.tipo_mimetype?.startsWith("image/") ||
+                      /\.(jpe?g|png|webp|gif)$/i.test(doc.nome_original || "");
+                    const urlDoc = formatarUrlImagem(doc.url_arquivo);
+
+                    return (
+                      <div
+                        key={doc.id}
+                        className="bloco-nao-quebrar border border-slate-300 rounded p-2 bg-slate-50/40 text-[10px]"
+                      >
+                        <div className="flex justify-between items-center mb-1">
+                          <span className="font-bold text-slate-800">
+                            {isImg ? "📷" : "📄"} {doc.nome_original}
+                          </span>
+                          <span className="text-[9px] text-slate-500">
+                            {formatarData(doc.data_upload)}
+                          </span>
+                        </div>
+                        {isImg && (
+                          <img
+                            src={urlDoc}
+                            alt={doc.nome_original}
+                            className="w-full max-h-64 object-contain border border-slate-200 rounded bg-white mt-1"
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </>
+        )}
+
         {/* CHECKLIST DE LIBERAÇÃO OPERACIONAL (EXIBIDO PARA EQUIPAMENTOS) */}
         {isEquipamento && (
-          <div className="mb-2 border border-black px-2.5 py-1 bg-slate-50 flex flex-wrap justify-between items-center text-[9.5px] font-bold">
+          <div className="mb-2 border border-black px-2.5 py-1 bg-slate-50 flex flex-wrap justify-between items-center text-[9.5px] font-bold bloco-nao-quebrar">
             <span className="uppercase font-black">Condição de Entrega:</span>
             <span>[ &nbsp; ] Liberado para Uso</span>
             <span>[ &nbsp; ] Liberado c/ Restrição</span>
@@ -677,7 +807,7 @@ export function ImprimirOS() {
         )}
 
         {/* ASSINATURAS */}
-        <div className="grid grid-cols-2 gap-6 mt-2 pt-1">
+        <div className="grid grid-cols-2 gap-6 mt-2 pt-1 bloco-nao-quebrar">
           {["tecnico", "setor"].map((tipo) => {
             const assinado =
               tipo === "tecnico" ? chamado.assinatura_tecnico : chamado.assinatura_setor;

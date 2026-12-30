@@ -92,6 +92,8 @@ export function TratarChamado() {
 
   // 📷 Múltiplas Fotos de Conclusão e Câmera Direta no Navegador
   const [fotosConclusao, setFotosConclusao] = useState([]);
+  // 📋 Prints/Imagens colados diretamente no campo de relatório (Ctrl + V)
+  const [printsHistorico, setPrintsHistorico] = useState([]);
   const [modalCameraAberta, setModalCameraAberta] = useState(false);
   const [carregandoCamera, setCarregandoCamera] = useState(false);
   const videoRef = useRef(null);
@@ -308,6 +310,36 @@ export function TratarChamado() {
   const injetarTextoRapido = (texto) => {
     if (chamado?.status === "Concluído") return;
     setDescricaoSolucao((prev) => (prev === "" ? texto : `${prev} ${texto}`));
+  };
+
+  // 📋 Captura de prints colados (Ctrl + V) diretamente no campo de relatório
+  const handleColarPrint = async (e) => {
+    if (chamado?.status === "Concluído") return;
+    const items = e.clipboardData?.items;
+    if (!items) return;
+
+    const imagens = [];
+    for (const item of items) {
+      if (item.type.startsWith("image/")) {
+        const file = item.getAsFile();
+        if (file) {
+          imagens.push(file);
+        }
+      }
+    }
+
+    if (imagens.length > 0) {
+      e.preventDefault();
+      const comprimidas = await Promise.all(
+        imagens.map((img, idx) => {
+          const nomeado = new File([img], `print_os_${id}_${Date.now()}_${idx}.png`, {
+            type: img.type || "image/png"
+          });
+          return comprimirImagemSeNecessario(nomeado);
+        })
+      );
+      setPrintsHistorico((prev) => [...prev, ...comprimidas]);
+    }
   };
 
   const abrirCameraEmbutida = async () => {
@@ -824,6 +856,10 @@ export function TratarChamado() {
       formData.append("fotos_conclusao", foto);
     });
 
+    printsHistorico.forEach((print) => {
+      formData.append("prints_historico", print);
+    });
+
     try {
       const res = await fetch(`${API_URL}/chamados/${id}/atualizar`, {
         method: "PUT",
@@ -837,6 +873,7 @@ export function TratarChamado() {
         localStorage.removeItem(CHAVE_RASCUNHO);
         setTemRascunhoRecuperado(false);
         setFotosConclusao([]);
+        setPrintsHistorico([]);
         setSetorDestinoReservaId("");
 
         if (status === "Concluído") {
@@ -1016,6 +1053,14 @@ export function TratarChamado() {
             className="px-4 py-2.5 bg-slate-800 hover:bg-slate-950 text-white rounded-xl text-xs font-black uppercase transition-all shadow-sm active:scale-95 flex items-center gap-1.5"
           >
             <span>🖨️</span> Imprimir OS
+          </button>
+
+          <button
+            type="button"
+            onClick={() => window.open(`/chamados/${id}/imprimir?completo=1`, "_blank")}
+            className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black uppercase transition-all shadow-sm active:scale-95 flex items-center gap-1.5"
+          >
+            <span>📑</span> Imprimir Dossiê
           </button>
         </div>
       </div>
@@ -1620,18 +1665,55 @@ export function TratarChamado() {
               </div>
             </div>
 
-            {/* RELATÓRIO DO SERVIÇO */}
-            <div>
-              <label className="text-[10px] font-black text-slate-400 uppercase mb-1 block">Relatório Descritivo do Serviço Executado</label>
+            {/* RELATÓRIO DO SERVIÇO (COM SUPORTE A CTRL + V DE PRINTS) */}
+            <div className="space-y-2">
+              <div className="flex flex-wrap justify-between items-center gap-1">
+                <label className="text-[10px] font-black text-slate-400 uppercase block">
+                  Relatório Descritivo do Serviço Executado
+                </label>
+                {!isConcluido && (
+                  <span className="text-[9px] font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded-md border border-blue-100">
+                    💡 Dica: cole prints com Ctrl+V aqui dentro
+                  </span>
+                )}
+              </div>
               <textarea
                 disabled={isConcluido}
                 required
                 rows={5}
                 className="w-full p-3.5 border-2 border-slate-100 rounded-2xl outline-none focus:border-blue-500 font-medium text-xs text-slate-700 resize-none transition-all bg-slate-50"
-                placeholder="Descreva detalhadamente o que foi realizado nesta visita..."
+                placeholder="Descreva detalhadamente o que foi realizado nesta visita... (Você também pode colar prints com Ctrl+V)"
                 value={descricaoSolucao}
                 onChange={(e) => setDescricaoSolucao(e.target.value)}
+                onPaste={handleColarPrint}
               />
+
+              {printsHistorico.length > 0 && (
+                <div className="bg-blue-50/60 p-2.5 rounded-2xl border border-blue-200/70 space-y-1.5">
+                  <span className="text-[10px] font-black text-blue-700 uppercase block">
+                    Prints / Imagens colados neste andamento ({printsHistorico.length})
+                  </span>
+                  <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
+                    {printsHistorico.map((print, idx) => (
+                      <div key={idx} className="relative">
+                        <img
+                          src={URL.createObjectURL(print)}
+                          alt={`Print ${idx + 1}`}
+                          className="w-full h-16 rounded-xl object-cover border border-blue-200 shadow-xs"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setPrintsHistorico((prev) => prev.filter((_, i) => i !== idx))}
+                          className="absolute -top-1.5 -right-1.5 bg-rose-600 hover:bg-rose-700 text-white w-5 h-5 rounded-full text-[10px] font-black shadow flex items-center justify-center"
+                          title="Remover print"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* 📷 EVIDÊNCIAS DE CONCLUSÃO (MÚLTIPLAS FOTOS) */}
@@ -1743,6 +1825,23 @@ export function TratarChamado() {
                     </div>
 
                     <p className="text-slate-600 font-medium whitespace-pre-wrap leading-relaxed">{h.texto_historico}</p>
+
+                    {Array.isArray(h.fotos) && h.fotos.length > 0 && (
+                      <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 pt-2">
+                        {h.fotos.map((urlFoto, idxFoto) => (
+                          <img
+                            key={`hist-foto-${i}-${idxFoto}`}
+                            src={`${BASE_URL}${urlFoto}`}
+                            alt={`Print andamento ${idxFoto + 1}`}
+                            className="w-full h-16 rounded-lg object-cover border border-slate-200 cursor-pointer hover:opacity-80 transition-opacity shadow-xs"
+                            onClick={() =>
+                              abrirVisualizadorInterno(`${BASE_URL}${urlFoto}`, `Print do Histórico - OS #${id}`, "imagem")
+                            }
+                            title="Toque para ampliar"
+                          />
+                        ))}
+                      </div>
+                    )}
 
                     {h.url_anexo &&
                       (() => {

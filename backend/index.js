@@ -1110,7 +1110,30 @@ app.get('/api/chamados/:id', permitirApenas(['admin', 'coordenador', 'tecnico', 
                             const listaFotos = (!errFotos && Array.isArray(fotosRows)) ? fotosRows : [];
                             chamado.fotos_abertura = listaFotos.filter(f => f.tipo === 'abertura');
                             chamado.fotos_conclusao = listaFotos.filter(f => f.tipo === 'conclusao');
-                            res.json(chamado);
+
+                            // 📋 Prints/Imagens colados nos registros do histórico (Ctrl + V)
+                            db.query(
+                                'SELECT historico_id, url_foto FROM chamados_historico_fotos WHERE chamado_id = ? ORDER BY id ASC',
+                                [id],
+                                (errHistFotos, histFotosRows) => {
+                                    const mapaFotosHist = {};
+                                    if (!errHistFotos && Array.isArray(histFotosRows)) {
+                                        histFotosRows.forEach((row) => {
+                                            if (!mapaFotosHist[row.historico_id]) {
+                                                mapaFotosHist[row.historico_id] = [];
+                                            }
+                                            mapaFotosHist[row.historico_id].push(row.url_foto);
+                                        });
+                                    }
+
+                                    chamado.historico = (chamado.historico || []).map((h) => ({
+                                        ...h,
+                                        fotos: mapaFotosHist[h.id] || []
+                                    }));
+
+                                    res.json(chamado);
+                                }
+                            );
                         }
                     );
                 });
@@ -1232,7 +1255,8 @@ app.put(
     permitirApenas(['admin', 'coordenador', 'tecnico']),
     upload.fields([
         { name: 'foto_conclusao', maxCount: 1 },
-        { name: 'fotos_conclusao', maxCount: 10 }
+        { name: 'fotos_conclusao', maxCount: 10 },
+        { name: 'prints_historico', maxCount: 10 }
     ]),
     (req, res) => {
         const { id } = req.params;
@@ -1252,6 +1276,7 @@ app.put(
             ...(req.files?.foto_conclusao || []),
             ...(req.files?.fotos_conclusao || [])
         ];
+        const printsHistorico = req.files?.prints_historico || [];
         const foto_conclusao = arquivosConclusao.length > 0 ? `/uploads/${arquivosConclusao[0].filename}` : null;
         const tecnico_nome = tecnico_responsavel || "Técnico do Sistema";
         const v_tecnico_id = tecnico_id && tecnico_id !== "" ? Number(tecnico_id) : null;
@@ -1346,32 +1371,7 @@ app.put(
                         }) : Promise.resolve();
 
                     atualizarEquipamento.then(() => {
-                        // 4. Grava no histórico do chamado
-                        if (descricao_solucao && descricao_solucao.trim() !== "") {
-                            const queryHist = `
-                                INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro) 
-                                VALUES (?, ?, ?, ?, NOW())
-                            `;
-                            conn.query(queryHist, [id, tecnico_nome, descricao_solucao, status], (errHist) => {
-                                if (errHist) {
-                                    return conn.rollback(() => {
-                                        conn.release();
-                                        res.status(500).json({ error: errHist.message });
-                                    });
-                                }
-
-                                conn.commit((errCommit) => {
-                                    if (errCommit) {
-                                        return conn.rollback(() => {
-                                            conn.release();
-                                            res.status(500).json({ error: errCommit.message });
-                                        });
-                                    }
-                                    conn.release();
-                                    res.json({ message: "Chamado e cronologia atualizados com sucesso!", foto_conclusao });
-                                });
-                            });
-                        } else {
+                        const finalizarCommit = () => {
                             conn.commit((errCommit) => {
                                 if (errCommit) {
                                     return conn.rollback(() => {
@@ -1380,8 +1380,54 @@ app.put(
                                     });
                                 }
                                 conn.release();
-                                res.json({ message: "Chamado atualizado com sucesso!", foto_conclusao });
+                                res.json({ message: "Chamado e cronologia atualizados com sucesso!", foto_conclusao });
                             });
+                        };
+
+                        // 4. Grava no histórico do chamado (mesmo se só houver prints colados)
+                        const temTexto = descricao_solucao && descricao_solucao.trim() !== "";
+                        const temPrints = printsHistorico.length > 0;
+
+                        if (temTexto || temPrints) {
+                            const textoFinalHist = temTexto ? descricao_solucao : "Evidências / prints anexados ao atendimento.";
+                            const queryHist = `
+                                INSERT INTO chamados_historico (chamado_id, tecnico_nome, texto_historico, status_momento, data_registro) 
+                                VALUES (?, ?, ?, ?, NOW())
+                            `;
+                            conn.query(queryHist, [id, tecnico_nome, textoFinalHist, status], (errHist, resHist) => {
+                                if (errHist) {
+                                    return conn.rollback(() => {
+                                        conn.release();
+                                        res.status(500).json({ error: errHist.message });
+                                    });
+                                }
+
+                                if (temPrints) {
+                                    const historicoId = resHist.insertId;
+                                    const valuesPrints = printsHistorico.map((arq) => [
+                                        historicoId,
+                                        Number(id),
+                                        `/uploads/${arq.filename}`
+                                    ]);
+                                    conn.query(
+                                        'INSERT INTO chamados_historico_fotos (historico_id, chamado_id, url_foto) VALUES ?',
+                                        [valuesPrints],
+                                        (errPrints) => {
+                                            if (errPrints) {
+                                                return conn.rollback(() => {
+                                                    conn.release();
+                                                    res.status(500).json({ error: errPrints.message });
+                                                });
+                                            }
+                                            finalizarCommit();
+                                        }
+                                    );
+                                } else {
+                                    finalizarCommit();
+                                }
+                            });
+                        } else {
+                            finalizarCommit();
                         }
                     }).catch(errEqCatch => {
                         conn.rollback(() => {
